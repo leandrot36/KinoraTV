@@ -1,6 +1,9 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.3.1 — PelisPedia + Kino Resolver. Fix: InvShiftRows (decryption) +
-// validación http del descifrado + navegador oculto sobre /vidurl/ como respaldo.
+// KinoraTv v1.3.2 — PelisPedia + Kino Resolver.
+// El dataLink de /vidurl/ trae los embeds CIFRADOS (AES-256-CBC). Los desciframos
+// con kino.crypto NATIVO (el mismo que usa el resolver; mi AES JS daba basura).
+// La URL del embed de Vidhide se pasa al resolver, que desempaqueta p,a,c,k,e,r
+// (sin navegador oculto). El navegador oculto esta MUERTO en este TV box.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -17,7 +20,7 @@ function unpack(ref) {
   try { const o = JSON.parse(ref); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; }
 }
 async function getText(url, headers) {
-  if (!/^https?:\/\//i.test(String(url))) { log("bad url", String(url).slice(0, 30)); return null; }
+  if (!/^https?:\/\//i.test(String(url))) return null;
   const r = await kino.fetch(url, { headers: headers || { "User-Agent": UA } });
   if (!r.ok) return null;
   return await r.text();
@@ -30,7 +33,17 @@ function resolveUrl(base, ref) {
 }
 function bytesToStr(b) { let s = ""; for (let i = 0; i < b.length; i += 1024) s += String.fromCharCode.apply(null, b.slice(i, i + 1024)); return s; }
 function strToBytes(s) { const o = []; for (let i = 0; i < s.length; i++) o.push(s.charCodeAt(i) & 255); return o; }
-function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
+function hexOf(bin) { let o = ""; for (let i = 0; i < bin.length; i++) o += (bin.charCodeAt(i) & 255).toString(16).padStart(2, "0"); return o; }
+function b64encode(bin) {
+  const B = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let o = "";
+  for (let i = 0; i < bin.length; i += 3) {
+    const a = bin.charCodeAt(i) & 255, b = i + 1 < bin.length ? bin.charCodeAt(i + 1) & 255 : NaN, c = i + 2 < bin.length ? bin.charCodeAt(i + 2) & 255 : NaN;
+    o += B[a >> 2] + B[(a & 3) << 4 | (b || 0) >> 4];
+    o += Number.isNaN(b) ? "=" : B[(b & 15) << 2 | (c || 0) >> 6];
+    o += Number.isNaN(c) ? "=" : B[c & 3];
+  }
+  return o;
+}
 
 function b64decode(s) {
   const d = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -43,7 +56,7 @@ function b64decode(s) {
   return out;
 }
 
-// ---- SHA-256 (tabla K verificada) ----
+// ---- SHA-256 manual (solo fallback si kino.crypto.hash no existe) ----
 const SHA_K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
 function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
 function sha256(bytes) {
@@ -62,14 +75,15 @@ function sha256(bytes) {
   }
   const out = []; for (let t = 0; t < 8; t++) out.push((H[t]>>>24)&255,(H[t]>>>16)&255,(H[t]>>>8)&255,H[t]&255); return out;
 }
+function bytesToHex(b) { let o = ""; for (let i = 0; i < b.length; i++) o += (b[i] & 255).toString(16).padStart(2, "0"); return o; }
 
-// ---- AES-256-CBC ----
+// ---- AES-256-CBC manual (solo fallback si kino.crypto.decrypt no existe) ----
 const SBOX = [0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16];
 const RBOX = (function(){ const r = new Array(256); for (let i = 0; i < 256; i++) r[SBOX[i]] = i; return r; })();
 const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
 function gmul(a, b) { let p = 0; for (let i = 0; i < 8; i++) { if (b & 1) p ^= a; const hi = a & 0x80; a = (a << 1) & 0xff; if (hi) a ^= 0x1b; b >>= 1; } return p & 0xff; }
 function expandKey(key) {
-  if (!key || key.length !== 32) { log("expandKey bad len", key && key.length); return null; }
+  if (!key || key.length !== 32) return null;
   const w = []; for (let i = 0; i < 8; i++) w.push([key[4*i]&255,key[4*i+1]&255,key[4*i+2]&255,key[4*i+3]&255]);
   for (let i = 8; i < 60; i++) {
     let t = w[i-1].slice();
@@ -81,7 +95,7 @@ function expandKey(key) {
 }
 function addRoundKey(s, w, off) { for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) s[c*4+r] ^= w[off+c][r]; }
 function invSubBytes(s) { for (let i = 0; i < 16; i++) s[i] = RBOX[s[i]]; }
-function invShiftRows(s) { const t = s.slice(); for (let r = 1; r < 4; r++) for (let c = 0; c < 4; c++) s[c*4+r] = t[((c - r + 4) % 4)*4 + r]; } // FIX: era (c+r) -> decryption invertido
+function invShiftRows(s) { const t = s.slice(); for (let r = 1; r < 4; r++) for (let c = 0; c < 4; c++) s[c*4+r] = t[((c - r + 4) % 4)*4 + r]; }
 function invMixColumns(s) {
   for (let c = 0; c < 4; c++) {
     const a0=s[c*4],a1=s[c*4+1],a2=s[c*4+2],a3=s[c*4+3];
@@ -107,20 +121,51 @@ function aesCbcDecrypt(data, iv, w) {
   let pad = out[out.length-1]; if (pad < 1 || pad > 16) pad = 0;
   return out.slice(0, out.length - pad);
 }
-function decryptLink(b64, aesKey) {
+
+// ---- clave: SHA-256(challenge+salt) via kino.crypto nativo ----
+function deriveKeyHex(challenge, salt) {
+  if (kino.crypto && typeof kino.crypto.hash === "function") {
+    try {
+      const hex = String(kino.crypto.hash("sha256", challenge + salt, { outputEncoding: "hex" })).toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(hex)) { log("key via kino.crypto"); return hex; }
+    } catch (e) { log("crypto.hash err", e.message); }
+  }
+  const hex = bytesToHex(sha256(strToBytes(challenge + salt)));
+  log("key via manual sha256", hex.slice(0, 16));
+  return hex;
+}
+
+// ---- descifrar link: AES-256-CBC via kino.crypto nativo (fallback manual) ----
+function decryptLink(b64, keyHex) {
   const raw = b64decode(b64);
   if (!raw || raw.length < 32) { log("b64 short", raw && raw.length); return null; }
-  const iv = raw.slice(0, 16), ct = raw.slice(16);
-  const w = expandKey(aesKey);
+  const ivBin = bytesToStr(raw.slice(0, 16));
+  const ctBin = bytesToStr(raw.slice(16));
+  const ivHex = hexOf(ivBin);
+  const ctB64 = b64encode(ctBin);
+  if (kino.crypto && typeof kino.crypto.decrypt === "function") {
+    try {
+      const plain = String(kino.crypto.decrypt("aes-256-cbc", {
+        key: keyHex, keyEncoding: "hex", iv: ivHex, ivEncoding: "hex",
+        data: ctB64, inputEncoding: "base64", outputEncoding: "utf8"
+      }));
+      const s = plain.replace(/`/g, "").trim();
+      if (/^https?:\/\//i.test(s)) { log("kino.crypto OK", s.slice(0, 55)); return s; }
+      log("kino.crypto not url", s.slice(0, 20));
+    } catch (e) { log("kino.crypto err", e && e.message ? e.message : e); }
+  }
+  // fallback manual
+  const w = expandKey(strToBytes(String.fromCharCode.apply(null, hexToBytes(keyHex))));
   if (!w) return null;
   try {
-    const plain = aesCbcDecrypt(ct, iv, w);
+    const plain = aesCbcDecrypt(raw.slice(16), raw.slice(0, 16), w);
     const s = bytesToStr(plain).replace(/`/g, "").trim();
-    if (!/^https?:\/\//i.test(s)) { log("decrypted not url", s.slice(0, 20)); return null; } // FIX: valida URL
-    log("decrypted", s.slice(0, 55));
-    return s;
-  } catch (e) { log("aes throw", e.message); return null; }
+    if (/^https?:\/\//i.test(s)) { log("manual OK", s.slice(0, 55)); return s; }
+    log("manual not url", s.slice(0, 20));
+  } catch (e) { log("manual err", e.message); }
+  return null;
 }
+function hexToBytes(hex) { const o = []; for (let i = 0; i < hex.length; i += 2) o.push(parseInt(hex.substr(i, 2), 16)); return o; }
 
 function extractPedia(html) {
   const start = html.indexOf("dataLink");
@@ -139,7 +184,7 @@ function extractPedia(html) {
   const sa = /LINK_SALT\s*=\s*'([^']+)'/.exec(html);
   const challenge = ch ? ch[1] : "b9fc7b891e8d9aa74d78f8475db3878c";
   const salt = sa ? sa[1] : "6d07665b9850a0db";
-  return { arr, key: sha256(strToBytes(challenge + salt)) };
+  return { arr, keyHex: deriveKeyHex(challenge, salt) };
 }
 function pickEmbeds(arr, lang) {
   const file = arr.find((f) => f.video_language === lang) || arr[0];
@@ -149,7 +194,6 @@ function pickEmbeds(arr, lang) {
 }
 function findM3u8(html) {
   let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/");
-  m = /["']file["']\s*:\s*["'](https?:\/\/[^"']+\.m3u8[^"']*)["']/i.exec(html); if (m) return m[1].replace(/\\\//g, "/");
   m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/");
   return null;
 }
@@ -192,16 +236,6 @@ async function viaResolver(embedUrl, referer, label) {
     log("resolver OK", main.url.slice(0, 60));
     return main;
   } catch (e) { log("resolver call err", e && e.code ? e.code : e.message); return null; }
-}
-async function viaBrowser(url, referer, label) {
-  if (!hasBrowser()) { log("browser no disponible"); return null; }
-  if (!/^https?:\/\//i.test(url)) { log("browser bad url"); return null; }
-  try {
-    const page = await kino.browser.capture(url, { timeoutMs: 20000, headers: { Referer: referer, "User-Agent": UA } });
-    if (page && page.media && page.media[0]) { const m = page.media[0]; return { url: m.url, mime: m.mime || mimeGuess(m.url) || HLS_MIME, headers: m.headers || { Referer: referer, "User-Agent": UA }, label: label + " · navegador" }; }
-    log("browser sin media");
-  } catch (e) { log("browser err", e && e.code ? e.code : e.message); }
-  return null;
 }
 async function viaFetch(embedUrl, referer, label) {
   const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Origin": referer.replace(/\/$/, "") });
@@ -285,20 +319,15 @@ export async function resolve(ref) {
   const pk = extractPedia(html);
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
-  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp);
+  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "key", pk.keyHex.slice(0, 12));
   const tried = [];
   for (const srv of embeds) {
-    const embedUrl = decryptLink(srv.link, pk.key);
+    const embedUrl = decryptLink(srv.link, pk.keyHex);
+    if (!embedUrl) { tried.push(srv.servername+"(dec)"); continue; }
     const baseLabel = (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel;
     let stream = null;
-    if (embedUrl) {
-      if (resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
-      if (!stream) stream = await viaBrowser(embedUrl, PEDIA + "/", baseLabel);
-      if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
-    } else {
-      // descifrado falló: el navegador oculto sobre la página /vidurl/ hace el JS de PelisPedia (descifra solo)
-      stream = await viaBrowser(PEDIA + path, PEDIA + "/", baseLabel);
-    }
+    if (resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
+    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
     if (stream) { stream.expiresInSeconds = 7200; if (!o.p) stream.alternatives = altsFor(srv.servername, o, embeds, lang); return stream; }
     tried.push(srv.servername);
   }

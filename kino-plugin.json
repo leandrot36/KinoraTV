@@ -1,8 +1,9 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "apiVersion": 6,
+  "browser": true,
   "entry": "plugin.js",
   "description": "Películas y series en latino con cadena de servidores de hasta 1080p: VideoAPI, Cuevana4 y CineCalidad, con respaldo automático entre ellos.",
   "homepage": "https://github.com/leandrot36/kinoratv",

@@ -1,61 +1,42 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.2.0",
-  "apiVersion": 6,
+  "version": "1.3.0",
+  "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
-  "description": "Películas y series en latino con cadena de servidores de hasta 1080p: PelisPedia (Vidhide, Voe, Streamwish) con respaldo automático entre ellos.",
+  "description": "Películas y series en latino hasta 1080p. Usa Kino Resolver para desbloquear Vidhide/Voe/Streamwish.",
   "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [
-    "pelispedia.mov",
-    "*.pelispedia.mov",
-    "morencius.com",
-    "*.morencius.com",
-    "vidhide.com",
-    "*.vidhide.com",
-    "voe.sx",
-    "*.voe.sx",
-    "streamwish.org",
-    "*.streamwish.org",
-    "embed69.org",
-    "*.embed69.org",
-    "api.themoviedb.org",
-    "image.tmdb.org"
+    "pelispedia.mov", "*.pelispedia.mov",
+    "morencius.com", "*.morencius.com",
+    "embed69.org", "*.embed69.org",
+    "vidhide.com", "*.vidhide.com",
+    "voe.sx", "*.voe.sx",
+    "streamwish.org", "*.streamwish.org",
+    "api.themoviedb.org", "image.tmdb.org"
   ],
   "streamHosts": "any",
+  "fetchHosts": "any",
   "capabilities": ["search", "home", "browse", "episodes", "resolve"],
-  "color": "#FF6B35",
-  "theme": {
-    "accent": "#FF6B35",
-    "onAccent": "#1A0E06",
-    "background": "#0D0B09",
-    "surface": "#1B1512"
-  },
-  "settings": [
-    {
-      "key": "reproduccion",
-      "label": "Reproducción",
-      "type": "section",
-      "hint": "Calidad máxima pedida a los servidores. Con 1080p no se sube más."
-    },
-    {
-      "key": "quality",
-      "label": "Calidad máxima",
-      "type": "select",
-      "default": "1080",
-      "options": [
-        { "value": "1080", "label": "1080p Full HD (recomendada)" },
-        { "value": "720", "label": "720p HD" },
-        { "value": "480", "label": "480p (ahorra datos)" },
-        { "value": "0", "label": "Sin límite (4K si la fuente la tiene)" }
-      ]
-    },
-    {
-      "key": "tmdbKey",
-      "label": "Llave de TMDB (solo Kino antiguo)",
-      "type": "text",
-      "hint": "Opcional. Solo para Kino antiguo; los nuevos ya tienen la suya."
+  "recommends": ["xuper-plugin/kino-plugin-kino-resolver"],
+  "consumes": {
+    "resolver": {
+      "repo": "xuper-plugin/kino-plugin-kino-resolver",
+      "door": "resolver",
+      "calls": ["resolve", "normalizeHost"]
     }
+  },
+  "color": "#FF6B35",
+  "theme": { "accent": "#FF6B35", "onAccent": "#1A0E06", "background": "#0D0B09", "surface": "#1B1512" },
+  "settings": [
+    { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima pedida a los servidores." },
+    { "key": "quality", "label": "Calidad máxima", "type": "select", "default": "1080", "options": [
+      { "value": "1080", "label": "1080p Full HD (recomendada)" },
+      { "value": "720", "label": "720p HD" },
+      { "value": "480", "label": "480p (ahorra datos)" },
+      { "value": "0", "label": "Sin límite" }
+    ]},
+    { "key": "tmdbKey", "label": "Llave de TMDB (solo Kino antiguo)", "type": "text", "hint": "Opcional. Los nuevos ya la tienen." }
   ]
 }

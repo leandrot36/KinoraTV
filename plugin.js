@@ -117,9 +117,21 @@ function aesCbcDecrypt(data, iv, w) {
   return out.slice(0, out.length - pad);
 }
 function decryptLink(b64, aesKey) {
-  const raw = b64decode(b64); if (raw.length < 32) return null;
+  const raw = b64decode(b64); 
+  if (raw.length < 32) { 
+    log("b64decode short", raw.length); 
+    return null; 
+  }
   const iv = raw.slice(0, 16), ct = raw.slice(16);
-  try { const plain = aesCbcDecrypt(ct, iv, expandKey(aesKey)); return bytesToStr(plain).replace(/`/g, "").trim(); } catch (e) { return null; }
+  log("decryptLink key[0:4]", aesKey.slice(0,4).join(","), "iv[0:4]", iv.slice(0,4).join(","));
+  try { 
+    const plain = aesCbcDecrypt(ct, iv, expandKey(aesKey)); 
+    log("decrypted[0:8]", plain.slice(0,8).join(","));
+    return bytesToStr(plain).replace(/`/g, "").trim(); 
+  } catch (e) { 
+    log("decrypt error", e.message); 
+    return null; 
+  }
 }
 
 // ---- extraer dataLink con balance de corchetes (no regex frágil) ---- // FIX 2

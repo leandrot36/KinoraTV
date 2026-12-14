@@ -1,9 +1,6 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.3.0 — PelisPedia + Kino Resolver (door "resolver").
-// Patrón probado por VerPelis/Megavideo: el dataLink de /vidurl/ trae los embeds
-// CIFRADOS (AES-256-CBC) con la clave derivada (SHA-256 de challenge+salt). Los
-// desciframos en JS puro -> URL del embed -> la pasamos a Kino Resolver (que hace
-// el anti-bot de Vidhide) -> m3u8. Fallbacks: navegador oculto, fetch directo.
+// KinoraTv v1.3.1 — PelisPedia + Kino Resolver. Fix: InvShiftRows (decryption) +
+// validación http del descifrado + navegador oculto sobre /vidurl/ como respaldo.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -20,6 +17,7 @@ function unpack(ref) {
   try { const o = JSON.parse(ref); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; }
 }
 async function getText(url, headers) {
+  if (!/^https?:\/\//i.test(String(url))) { log("bad url", String(url).slice(0, 30)); return null; }
   const r = await kino.fetch(url, { headers: headers || { "User-Agent": UA } });
   if (!r.ok) return null;
   return await r.text();
@@ -34,7 +32,6 @@ function bytesToStr(b) { let s = ""; for (let i = 0; i < b.length; i += 1024) s 
 function strToBytes(s) { const o = []; for (let i = 0; i < s.length; i++) o.push(s.charCodeAt(i) & 255); return o; }
 function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
 
-// ---- base64 ----
 function b64decode(s) {
   const d = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const out = []; s = String(s).replace(/[^A-Za-z0-9+/]/g, "");
@@ -46,7 +43,7 @@ function b64decode(s) {
   return out;
 }
 
-// ---- SHA-256 (tabla K verificada en Wikipedia + hash.js) ----
+// ---- SHA-256 (tabla K verificada) ----
 const SHA_K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
 function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
 function sha256(bytes) {
@@ -84,7 +81,7 @@ function expandKey(key) {
 }
 function addRoundKey(s, w, off) { for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) s[c*4+r] ^= w[off+c][r]; }
 function invSubBytes(s) { for (let i = 0; i < 16; i++) s[i] = RBOX[s[i]]; }
-function invShiftRows(s) { const t = s.slice(); for (let r = 1; r < 4; r++) for (let c = 0; c < 4; c++) s[c*4+r] = t[((c+r)%4)*4+r]; }
+function invShiftRows(s) { const t = s.slice(); for (let r = 1; r < 4; r++) for (let c = 0; c < 4; c++) s[c*4+r] = t[((c - r + 4) % 4)*4 + r]; } // FIX: era (c+r) -> decryption invertido
 function invMixColumns(s) {
   for (let c = 0; c < 4; c++) {
     const a0=s[c*4],a1=s[c*4+1],a2=s[c*4+2],a3=s[c*4+3];
@@ -98,7 +95,7 @@ function invBlock(b, w) {
   addRoundKey(b, w, 56);
   for (let r = 13; r >= 1; r--) { invSubBytes(b); invShiftRows(b); addRoundKey(b, w, r*4); invMixColumns(b); }
   invSubBytes(b); invShiftRows(b); addRoundKey(b, w, 0);
-  return b; // FIX: antes faltaba el return -> dec=undefined -> "cannot read property '0'"
+  return b;
 }
 function aesCbcDecrypt(data, iv, w) {
   const out = []; let prev = iv.slice();
@@ -116,11 +113,15 @@ function decryptLink(b64, aesKey) {
   const iv = raw.slice(0, 16), ct = raw.slice(16);
   const w = expandKey(aesKey);
   if (!w) return null;
-  try { const plain = aesCbcDecrypt(ct, iv, w); const s = bytesToStr(plain).replace(/`/g, "").trim(); log("decrypted", s.slice(0, 50)); return s; }
-  catch (e) { log("aes throw", e.message); return null; }
+  try {
+    const plain = aesCbcDecrypt(ct, iv, w);
+    const s = bytesToStr(plain).replace(/`/g, "").trim();
+    if (!/^https?:\/\//i.test(s)) { log("decrypted not url", s.slice(0, 20)); return null; } // FIX: valida URL
+    log("decrypted", s.slice(0, 55));
+    return s;
+  } catch (e) { log("aes throw", e.message); return null; }
 }
 
-// ---- extraer dataLink (balance de corchetes) ----
 function extractPedia(html) {
   const start = html.indexOf("dataLink");
   if (start < 0) return null;
@@ -154,7 +155,6 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// ---- Kino Resolver ----
 let _resolverUp = null;
 async function probeResolver() {
   if (_resolverUp !== null) return _resolverUp;
@@ -164,7 +164,7 @@ async function probeResolver() {
   return _resolverUp;
 }
 function resolverStream(s, defaultReferer, baseLabel) {
-  if (!s || !s.url) return null;
+  if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null;
   const hdrs = {};
   if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); }
   if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer;
@@ -193,11 +193,13 @@ async function viaResolver(embedUrl, referer, label) {
     return main;
   } catch (e) { log("resolver call err", e && e.code ? e.code : e.message); return null; }
 }
-async function viaBrowser(embedUrl, referer, label) {
-  if (!hasBrowser()) return null;
+async function viaBrowser(url, referer, label) {
+  if (!hasBrowser()) { log("browser no disponible"); return null; }
+  if (!/^https?:\/\//i.test(url)) { log("browser bad url"); return null; }
   try {
-    const page = await kino.browser.capture(embedUrl, { timeoutMs: 20000, headers: { Referer: referer, "User-Agent": UA } });
+    const page = await kino.browser.capture(url, { timeoutMs: 20000, headers: { Referer: referer, "User-Agent": UA } });
     if (page && page.media && page.media[0]) { const m = page.media[0]; return { url: m.url, mime: m.mime || mimeGuess(m.url) || HLS_MIME, headers: m.headers || { Referer: referer, "User-Agent": UA }, label: label + " · navegador" }; }
+    log("browser sin media");
   } catch (e) { log("browser err", e && e.code ? e.code : e.message); }
   return null;
 }
@@ -222,7 +224,6 @@ async function viaFetch(embedUrl, referer, label) {
   return { url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: label + (height ? " · " + height + "p" : "") };
 }
 
-// ---- TMDB + catálogo (igual que antes) ----
 async function tmdb(path, params) {
   await null;
   if (typeof kino.tmdb === "function") { try { return await kino.tmdb(path, params || {}); } catch (e) { log("kino.tmdb:", e.message); } }
@@ -268,7 +269,6 @@ export async function episodes(ref) {
   return { series: { title: show.name||o.ti, poster: show.poster_path ? "https://image.tmdb.org/t/p/w500"+show.poster_path : undefined, backdrop: show.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+show.backdrop_path : undefined, overview: show.overview||undefined, year: String(show.first_air_date||"").slice(0,4)||undefined, rating: typeof show.vote_average==="number" ? Math.round(show.vote_average*10)/10 : undefined, ids: { tmdb: t } }, episodes: eps };
 }
 
-// ---- RESOLVE ----
 export async function resolve(ref) {
   const o = unpack(ref); await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
@@ -285,16 +285,20 @@ export async function resolve(ref) {
   const pk = extractPedia(html);
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
-  log("embeds", embeds.map((e)=>e.servername).join(","));
+  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp);
   const tried = [];
   for (const srv of embeds) {
     const embedUrl = decryptLink(srv.link, pk.key);
-    if (!embedUrl) { tried.push(srv.servername+"(dec)"); continue; }
     const baseLabel = (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel;
     let stream = null;
-    if (resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
-    if (!stream) stream = await viaBrowser(embedUrl, PEDIA + "/", baseLabel);
-    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
+    if (embedUrl) {
+      if (resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
+      if (!stream) stream = await viaBrowser(embedUrl, PEDIA + "/", baseLabel);
+      if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
+    } else {
+      // descifrado falló: el navegador oculto sobre la página /vidurl/ hace el JS de PelisPedia (descifra solo)
+      stream = await viaBrowser(PEDIA + path, PEDIA + "/", baseLabel);
+    }
     if (stream) { stream.expiresInSeconds = 7200; if (!o.p) stream.alternatives = altsFor(srv.servername, o, embeds, lang); return stream; }
     tried.push(srv.servername);
   }

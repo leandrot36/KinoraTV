@@ -1,114 +1,58 @@
 {
-  "id": "archive-org",
-  "name": "Internet Archive",
-  "version": "1.6.1",
-  "apiVersion": 37,
+  "id": "kinoratv",
+  "name": "KinoraTv",
+  "version": "1.0.0",
+  "apiVersion": 6,
   "entry": "plugin.js",
-  "description": "Películas de dominio público y televisión clásica de archive.org",
-  "author": "kinotvapp",
-  "homepage": "https://github.com/kinotvapp/kino-plugin-archive",
+  "description": "Películas y series en latino con cadena de servidores de hasta 1080p: VideoAPI, Cuevana4 y CineCalidad, con respaldo automático entre ellos.",
+  "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [
-    "archive.org",
-    "*.archive.org"
+    "videoapi.la",
+    "vimeos.net",
+    "*.vimeos.net",
+    "vimeos.zip",
+    "*.vimeos.zip",
+    "cuevana3b.lat",
+    "cuevana3o.lat",
+    "cuevana3ai.lat",
+    "cuevana-4.com",
+    "www.cinecalidad.am",
+    "cinecalidad.am",
+    "api.themoviedb.org"
   ],
-  "capabilities": [
-    "search",
-    "home",
-    "browse",
-    "episodes",
-    "resolve",
-    "download",
-    "screen",
-    "homeWidget"
-  ],
-  "screen": {
-    "label": "Internet Archive",
-    "icon": "movie",
-    "menuOpens": "screen",
-    "opensFrom": [
-      "menu"
-    ]
-  },
-  "color": "#E0A030",
+  "streamHosts": "any",
+  "capabilities": ["search", "home", "browse", "episodes", "resolve"],
+  "color": "#FF6B35",
   "theme": {
-    "accent": "#E0A030",
-    "onAccent": "#1A1204",
-    "background": "#0F0D09",
-    "surface": "#1B1710"
+    "accent": "#FF6B35",
+    "onAccent": "#1A0E06",
+    "background": "#0D0B09",
+    "surface": "#1B1512"
   },
-  "icon": "icon.png",
   "settings": [
     {
-      "key": "url1",
-      "label": "Dirección 1",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
+      "key": "reproduccion",
+      "label": "Reproducción",
+      "type": "section",
+      "hint": "Calidad máxima pedida a los servidores. Con 1080p el plugin nunca sube de ahí; si el título no la tiene, usa la mejor disponible."
     },
     {
-      "key": "cat1",
-      "label": "Categoría 1",
+      "key": "quality",
+      "label": "Calidad máxima",
+      "type": "select",
+      "default": "1080",
+      "options": [
+        { "value": "1080", "label": "1080p Full HD (recomendada)" },
+        { "value": "720", "label": "720p HD" },
+        { "value": "480", "label": "480p (ahorra datos)" },
+        { "value": "0", "label": "Sin límite (4K si la fuente la tiene)" }
+      ]
+    },
+    {
+      "key": "tmdbKey",
+      "label": "Llave de TMDB (solo Kino antiguo)",
       "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
-    },
-    {
-      "key": "url2",
-      "label": "Dirección 2",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
-    },
-    {
-      "key": "cat2",
-      "label": "Categoría 2",
-      "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
-    },
-    {
-      "key": "url3",
-      "label": "Dirección 3",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
-    },
-    {
-      "key": "cat3",
-      "label": "Categoría 3",
-      "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
-    },
-    {
-      "key": "url4",
-      "label": "Dirección 4",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
-    },
-    {
-      "key": "cat4",
-      "label": "Categoría 4",
-      "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
-    },
-    {
-      "key": "url5",
-      "label": "Dirección 5",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
-    },
-    {
-      "key": "cat5",
-      "label": "Categoría 5",
-      "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
-    },
-    {
-      "key": "url6",
-      "label": "Dirección 6",
-      "type": "url",
-      "hint": "https://archive.org/details/… o una búsqueda"
-    },
-    {
-      "key": "cat6",
-      "label": "Categoría 6",
-      "type": "text",
-      "hint": "Opcional: nombre de la fila en el Home"
+      "hint": "Opcional. Solo para Kino antiguo; los nuevos ya tienen la suya."
     }
   ]
 }

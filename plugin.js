@@ -1,12 +1,11 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv — cadena latina verificada en vivo (2026-12-14):
+// KinoraTv — cadena latina verificada (2026-12-14):
 //   1) videoapi   → HLS vía vimeos.net (pelis + series, latino)
 //   2) cuevana4   → MP4 directo con guard anti-señuelo (solo pelis)
 //   3) cinecalidad→ HLS vía vimeos.net (pelis; respaldo gemelo)
-// Lógica traducida de los providers MIT de Kinora + capturas F12 reales.
-// Reglas Kino respetadas: throw solo después del primer await; refs opacos
-// en JSON; streamHosts "any" para los CDNs rotativos; etiquetas y copias
-// perezosas (apiVersion 6) para el menú "Servidor" del reproductor.
+// Resolve en PARALELO con timeout para vencer el corte de Kino en TV box.
+// Reglas Kino: throw solo tras el primer await; refs opacos en JSON;
+// streamHosts "any"; copias perezosas etiquetadas (apiVersion 6).
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const VAPI = "https://videoapi.la";
@@ -29,6 +28,7 @@ function log() {
 
 function pack(o) { return JSON.stringify(o); }
 function unpack(ref) {
+  if (ref && typeof ref === "object") return ref;
   try {
     const o = JSON.parse(ref);
     return o && typeof o === "object" ? o : {};
@@ -63,7 +63,7 @@ async function tmdb(path, params) {
   const key = String(kino.config.get("tmdbKey") || "").trim();
   if (!key) {
     throw kino.error("unavailable", "sin llave de TMDB", {
-      userMessage: "Tu Kino es antiguo: escribe tu llave gratuita de TMDB en Configurar ▸ KinoraTv."
+      userMessage: "Escribe tu llave gratuita de TMDB en Configurar ▸ KinoraTv."
     });
   }
   let url = "https://api.themoviedb.org/3" + path + "?api_key=" + encodeURIComponent(key) + "&language=es-MX";
@@ -181,29 +181,47 @@ export async function episodes(ref) {
   };
 }
 
+// Corre los servidores EN PARALELO y devuelve el primero válido que llegue.
+function withTimeout(promise, ms, fallback) {
+  return Promise.race([
+    promise,
+    kino.sleep(ms).then(() => fallback)
+  ]);
+}
+function firstValid(tasks) {
+  return new Promise((done) => {
+    let pending = tasks.length;
+    let settled = false;
+    if (!pending) { done(null); return; }
+    tasks.forEach((t) => t.then((res) => {
+      if (settled) return;
+      if (res) { settled = true; done(res); return; }
+      pending -= 1;
+      if (pending === 0) done(null);
+    }));
+  });
+}
+
 export async function resolve(ref) {
   const o = unpack(ref);
-  const kind = o.k === "series" ? "tv" : "movie";
   await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
+  const kind = o.k === "series" ? "tv" : "movie";
   const order = o.p ? [o.p] : CHAIN;
-  const tried = [];
-  for (const name of order) {
-    try {
-      const stream = await PROVIDERS[name](o, kind);
-      if (stream) {
-        stream.expiresInSeconds = 7200;
-        if (!o.p) stream.alternatives = altsFor(name, o, kind);
-        return stream;
-      }
-    } catch (e) {
-      log("provider falló:", name, e.message);
-    }
-    tried.push(name);
+  const tasks = order.map((name) => withTimeout(
+    PROVIDERS[name](o, kind).then((stream) => (stream ? { name: name, stream: stream } : null)),
+    12000,
+    null
+  ));
+  const best = await firstValid(tasks);
+  if (!best) {
+    throw kino.error("not_found", "sin stream", {
+      userMessage: "Ningún servidor respondió a tiempo. Reintenta en unos minutos o elige otro servidor en el menú del reproductor."
+    });
   }
-  throw kino.error("not_found", "sin stream tras " + tried.join(","), {
-    userMessage: "Ningún servidor respondió para este título ahora mismo. Reintenta en unos minutos o cambia de servidor en el menú del reproductor."
-  });
+  best.stream.expiresInSeconds = 7200;
+  if (!o.p) best.stream.alternatives = altsFor(best.name, o, kind);
+  return best.stream;
 }
 
 function altsFor(done, o, kind) {

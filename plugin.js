@@ -1,9 +1,9 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.4.3 — PelisPedia + unpacker + Kino Resolver + SCREEN de busqueda general.
-// NUEVO: screen() = lupa propia que busca en TODO el catalogo (pelis+series+anime),
-//   con resultados clicables que reproducen directo. Se abre desde el menu del plugin.
-// Mantiene: AES corregido, unpack p,a,c,k,e,d, paralelo, retry resolver, pinQuality 1080p,
-//   home con cache, scopedSearch global, browser ultimo recurso.
+// KinoraTv v1.4.5 — Plan B: SIN screen. Home nativo con todas las secciones como
+// vista principal (comportamiento 1.4.2) + icono. Busqueda general via lupa global
+// de Kino (search) y scopedSearch global.
+// Mantiene: AES-256-CBC corregido, unpack p,a,c,k,e,d, paralelo, retry resolver,
+//   pinQuality 1080p fijo, home 15 secciones con cache, browser ultimo recurso.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -398,45 +398,6 @@ export async function episodes(ref) {
   const per = await Promise.all(seasons.map(async (s)=>{ try { const det = await tmdb("/tv/"+t+"/season/"+s.season_number, {}); return (det.episodes||[]).map((e)=>({ season: s.season_number, number: e.episode_number, ref: pack({ k:"series", t, ti: show.name||"", ot: show.original_name||"", s: s.season_number, e: e.episode_number }), title: e.name||("Episodio "+e.episode_number), still: e.still_path ? "https://image.tmdb.org/t/p/w500"+e.still_path : undefined, overview: e.overview||undefined, airDate: e.air_date||undefined, runtimeMinutes: e.runtime||undefined })); } catch (e2) { log("temp:", s.season_number, e2.message); return []; } }));
   const eps = []; for (const l of per) for (const e of l) eps.push(e);
   return { series: { title: show.name||o.ti, poster: show.poster_path ? "https://image.tmdb.org/t/p/w500"+show.poster_path : undefined, backdrop: show.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+show.backdrop_path : undefined, overview: show.overview||undefined, year: String(show.first_air_date||"").slice(0,4)||undefined, rating: typeof show.vote_average==="number" ? Math.round(show.vote_average*10)/10 : undefined, ids: { tmdb: t } }, episodes: eps };
-}
-
-// ---- SCREEN: lupa general de TODO el catalogo ----
-export async function screen(ctx) {
-  await null;
-  const state = (ctx && ctx.state) || {};
-  const q = typeof state.q === "string" ? state.q : "";
-  const results = Array.isArray(state.results) ? state.results : [];
-  const children = [
-    { type: "Text", key: "t1", text: "Buscar en todo KinoraTv", style: "h3" },
-    { type: "Text", key: "t2", text: "Películas, series y anime de todo el catálogo (no solo una sección).", color: "secondary" },
-    { type: "Form", key: "f", onSubmitted: "q", gap: 12, children: [
-      { type: "TextField", key: "q", labelText: "Título", value: q, maxLength: 120 },
-      { type: "ElevatedButton", key: "go", labelText: "Buscar", submit: true }
-    ]}
-  ];
-  if (q && !results.length) children.push({ type: "Text", key: "none", text: "Sin resultados para \"" + q + "\".", color: "secondary" });
-  for (const it of results.slice(0, 30)) {
-    children.push({
-      type: "ElevatedButton", key: "r-" + it.id,
-      labelText: (it.kind === "series" ? "📺 " : "🎬 ") + it.title + (it.year ? " (" + it.year + ")" : ""),
-      onPressed: { go: { play: { ref: it.ref, kind: it.kind, id: it.id, title: it.title } } }
-    });
-  }
-  return {
-    type: "Scaffold", key: "app",
-    appBar: { mergeWithKinoBar: true, dense: true, title: "KinoraTv · Buscar", leading: { close: true } },
-    body: { type: "SingleChildScrollView", key: "sv", children: [ { type: "Column", key: "col", padding: 24, gap: 12, crossAxisAlignment: "stretch", children: children } ] }
-  };
-}
-export async function screenEvent(ctx) {
-  const ev = (ctx && (ctx.name || ctx.event)) || "";
-  if (ev === "q") {
-    const v = ctx && ctx.value;
-    const q = String((v && typeof v === "object" ? v.q : v) || "").trim();
-    const results = q ? await search({ q: q }) : [];
-    return { state: { q: q, results: results } };
-  }
-  return null;
 }
 
 export async function resolve(ref) {

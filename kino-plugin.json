@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
@@ -19,13 +19,7 @@
   ],
   "streamHosts": "any",
   "fetchHosts": "any",
-  "capabilities": ["search", "home", "browse", "episodes", "resolve", "screen"],
-  "screen": {
-    "label": "Buscar en todo",
-    "labelEn": "Search all",
-    "icon": "search",
-    "opensFrom": ["menu"]
-  },
+  "capabilities": ["search", "home", "browse", "episodes", "resolve"],
   "recommends": ["xuper-plugin/kino-plugin-kino-resolver"],
   "consumes": {
     "resolver": {

@@ -1,10 +1,11 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
+  "icon": "icon.png",
   "description": "Películas y series en latino hasta 1080p. Usa Kino Resolver para desbloquear Vidhide/Voe/Streamwish.",
   "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [
@@ -18,7 +19,14 @@
   ],
   "streamHosts": "any",
   "fetchHosts": "any",
-  "capabilities": ["search", "home", "browse", "episodes", "resolve"],
+  "capabilities": ["search", "home", "browse", "episodes", "resolve", "screen"],
+  "screen": {
+    "label": "Buscar en todo",
+    "labelEn": "Search all",
+    "icon": "search",
+    "menuOpens": "screen",
+    "opensFrom": ["menu"]
+  },
   "recommends": ["xuper-plugin/kino-plugin-kino-resolver"],
   "consumes": {
     "resolver": {

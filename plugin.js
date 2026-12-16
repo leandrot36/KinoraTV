@@ -1,11 +1,10 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.4.1 — PelisPedia + desempaquetador propio + Kino Resolver.
-// NUEVO: viaUnpack (p,a,c,k,e,d) extrae el m3u8 de Vidhide/StreamWish DIRECTO,
-//   sin navegador y sin esperar timeouts del resolver (1a via, ~2-5s).
-// Orden por embed: unpack -> resolver -> fetch. Embeds en paralelo.
-// Navegador oculto solo como ULTIMO recurso (1 intento sobre /vidurl/).
-// Search global (lupa): pelis+series+anime, 40 resultados por popularidad.
-// Mantiene: AES-256-CBC corregido, pinQuality 1080p fijo, home con cache.
+// KinoraTv v1.4.2 — PelisPedia + unpacker propio + Kino Resolver.
+// NUEVO: scopedSearch() hace que CUALQUIER lupa del plugin busque en TODO el
+//   catalogo (pelis+series+anime, todos los generos), no solo en la seccion.
+// NUEVO: reintento automatico del resolver cuando da timeout (transitorio).
+// Mantiene: AES-256-CBC corregido, unpack p,a,c,k,e,d, paralelo, pinQuality 1080p,
+//   home con cache, browser como ultimo recurso.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -185,7 +184,7 @@ function pickEmbeds(arr, lang) {
   return SERVER_ORDER.filter((n) => byName[n]).map((n) => byName[n]);
 }
 
-// ---- NUEVO: desempaquetador p,a,c,k,e,d (Dean Edwards) ----
+// ---- unpacker p,a,c,k,e,d ----
 function unpackPE(src) {
   const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\), *(\d+), *(.*)\)\)/s.exec(String(src));
   if (!m) return "";
@@ -237,9 +236,8 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
-// ---- vias de resolucion ----
 async function viaUnpack(embedUrl, referer, label) {
-  const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer });
+  const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" });
   if (!eh) return null;
   let m3u8 = findM3u8(eh);
   if (!m3u8) {
@@ -277,17 +275,24 @@ function resolverStream(s, defaultReferer, baseLabel) {
   return stream;
 }
 async function viaResolver(embedUrl, referer, label) {
-  try {
-    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", res && res.error); return null; }
-    const main = resolverStream(res.streams[0], referer, label);
-    if (!main) return null;
-    const pinned = await pinQuality(main.url, referer);
-    main.url = pinned.url;
-    if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
-    log("resolver OK", main.url.slice(0, 60));
-    return main;
-  } catch (e) { log("resolver call err", e && e.code ? e.code : e.message); return null; }
+  for (let attempt = 0; attempt < 2; attempt++) {   // reintento solo en timeout
+    try {
+      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", res && res.error); return null; }
+      const main = resolverStream(res.streams[0], referer, label);
+      if (!main) return null;
+      const pinned = await pinQuality(main.url, referer);
+      main.url = pinned.url;
+      if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
+      log("resolver OK", main.url.slice(0, 60));
+      return main;
+    } catch (e) {
+      const code = e && e.code ? e.code : "";
+      log("resolver call err", code || (e && e.message));
+      if (code !== "timeout") return null;
+    }
+  }
+  return null;
 }
 async function viaFetch(embedUrl, referer, label) {
   const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Origin": referer.replace(/\/$/, "") });
@@ -334,13 +339,17 @@ function toItem(r, kindForced) {
   return { id: "t"+r.id, ref: pack({ k: kind, t: r.id, ti: r.title||r.name||"", ot: r.original_title||r.original_name||"" }), title: String(r.title||r.name||"Sin título"), kind, year: year||undefined, poster: r.poster_path ? "https://image.tmdb.org/t/p/w500"+r.poster_path : undefined, backdrop: r.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+r.backdrop_path : undefined, overview: r.overview||undefined, originalTitle: r.original_title||r.original_name||undefined, rating: typeof r.vote_average==="number" ? Math.round(r.vote_average*10)/10 : undefined, ids: { tmdb: r.id }, badges: ["Latino"] };
 }
 
-// ---- LUPA GENERAL: busca en TODO el catalogo (pelis+series+anime), 40 resultados ----
+// ---- LUPA GENERAL: search global + scopedSearch que IGNORA la seccion ----
 export async function search(query) {
   const q = String(query.q || "").trim(); if (!q) return [];
   const data = await tmdb("/search/multi", { query: q, include_adult: false });
   const res = (data.results || []).filter((r) => (r.media_type === "movie" || r.media_type === "tv") && r.id);
   res.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
   return res.slice(0, 40).map((r) => toItem(r));
+}
+export async function scopedSearch(ref, query) {
+  await null;
+  return search(query); // toda lupa busca en TODO el catalogo, no solo en la fila
 }
 
 const HOME_ROWS = [
@@ -417,9 +426,9 @@ export async function resolve(ref) {
     const embedUrl = decryptLink(srv.link, pk.keyHex);
     if (!embedUrl) return null;
     const baseLabel = (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel;
-    let stream = await viaUnpack(embedUrl, PEDIA + "/", baseLabel);      // 1a: directo, rapido
-    if (!stream && resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel); // 2a: resolver
-    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel); // 3a: fetch simple
+    let stream = await viaUnpack(embedUrl, PEDIA + "/", baseLabel);
+    if (!stream && resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
+    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
     if (stream) stream._server = srv.servername;
     return stream;
   })().catch(() => null));
@@ -430,10 +439,9 @@ export async function resolve(ref) {
     if (!o.p) stream.alternatives = altsFor(srvName, o, embeds, lang);
     return stream;
   }
-  // ULTIMO recurso: navegador oculto sobre la pagina (1 intento)
   const last = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
   if (last) { last.expiresInSeconds = 7200; return last; }
-  throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverUp ? "Ningún servidor dio video para este título en tu dispositivo. Prueba otro título u otro servidor." : "Instala el plugin Kino Resolver para reproducir." });
+  throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverUp ? "Este título exige navegador web y tu TV no lo soporta. Prueba en el celular u otro título." : "Instala el plugin Kino Resolver para reproducir." });
 }
 function altsFor(done, o, embeds, lang) {
   return embeds.filter((s) => s.servername !== done).map((s) => ({ label: (SERVER_LABEL[s.servername]||s.servername) + " · " + (LANG_LABEL[lang]||lang), ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));

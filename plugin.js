@@ -1,17 +1,20 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.4.9 — Paralelo de olas + REINTENTO del resolver en timeout (restaurado
-// de 1.4.5: recupera titles como "La Odisea" cuyos hosters timeoutean una vez).
-//   Ola1 = 3x viaResolver en paralelo (2 intentos c/u si timeout), gana el primero.
-//   Ola2 = 3x viaDirect (1 fetch: m3u8/unpack) solo si Ola1 fallo.
-//   Ola3 = 1x viaBrowser ultimo recurso.
-//   Arranque: imdb + probeResolver en paralelo.
-// Mantiene: AES-256-CBC corregido, pinQuality 1080p fijo (sin ABR), home 15 secciones
-//   con cache, icono, scopedSearch global, alternatives lazy por servidor.
+// KinoraTv v1.5.0 — PRIORIDAD DE CALIDAD CORRECTA:
+//   * Dentro del resolver: elige el mirror con 1080p (prueba hasta 2).
+//   * Entre servidores: si uno da 720p rapido, espera hasta 6s (grace) por un 1080p;
+//     si llega lo usa, si no usa el 720p (no espera timeouts eternos).
+//   * Piso MIN_HEIGHT=720: rechaza variantes <720 (elimina 480); solo acepta <720
+//     si es lo unico disponible (ultimo recurso).
+//   * pinQuality fija la variante (sin ABR que baje al adelantar).
+// Mantiene: AES corregido, olas paralelas, retry resolver, home 15 secciones cache,
+//   icono, scopedSearch global, browser ultimo recurso.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
+const MIN_HEIGHT = 720;      // piso: nunca por debajo de 720
+const GRACE_MS = 6000;       // espera maxima por un 1080p antes de conformarse con 720p
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
 const SERVER_LABEL = { vidhide: "Vidhide", voe: "Voe", streamwish: "Streamwish", doodstream: "Dood", filemoon: "Filemoon", rapidvideo: "Rapid" };
 const SERVER_ORDER = ["vidhide", "voe", "streamwish"];
@@ -61,7 +64,6 @@ function b64decode(s) {
 }
 function qualityCap() { let cap = Number(kino.config.get("quality") || "1080") || 0; if (cap < 720 || cap > 1080) cap = 1080; return cap; }
 
-// ---- SHA-256 (tabla K verificada) ----
 const SHA_K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
 function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
 function sha256(bytes) {
@@ -81,7 +83,6 @@ function sha256(bytes) {
   const out = []; for (let t = 0; t < 8; t++) out.push((H[t]>>>24)&255,(H[t]>>>16)&255,(H[t]>>>8)&255,H[t]&255); return out;
 }
 
-// ---- AES-256-CBC (RCON corregido) ----
 const SBOX = [0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16];
 const RBOX = (function(){ const r = new Array(256); for (let i = 0; i < 256; i++) r[SBOX[i]] = i; return r; })();
 const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
@@ -186,7 +187,6 @@ function pickEmbeds(arr, lang) {
   return SERVER_ORDER.filter((n) => byName[n]).map((n) => byName[n]);
 }
 
-// ---- unpacker p,a,c,k,e,d ----
 function unpackPE(src) {
   const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\), *(\d+), *(.*)\)\)/s.exec(String(src));
   if (!m) return "";
@@ -219,7 +219,7 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// ---- fija variante 1080p (sin ABR) ----
+// ---- fija variante: mejor <= cap; expone height para priorizar 1080 ----
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer });
@@ -239,7 +239,6 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
-// ---- via directa: 1 fetch (m3u8 en claro o unpack) ----
 async function viaDirect(embedUrl, referer, label) {
   const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" });
   if (!eh) return null;
@@ -251,8 +250,11 @@ async function viaDirect(embedUrl, referer, label) {
   if (!m3u8) return null;
   const abs = resolveUrl(embedUrl, m3u8);
   const pinned = await pinQuality(abs, embedUrl);
+  if (pinned.height > 0 && pinned.height < MIN_HEIGHT) { log("direct lowq", pinned.height); return null; }
   log("direct OK", pinned.url.slice(0, 55));
-  return { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
+  const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
+  s._height = pinned.height;
+  return s;
 }
 
 let _resolverUp = null;
@@ -279,19 +281,27 @@ function resolverStream(s, defaultReferer, baseLabel) {
   if (Array.isArray(s.subtitles) && s.subtitles.length) stream.subtitles = s.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" }));
   return stream;
 }
-// ---- via resolver CON REINTENTO en timeout (restaurado de 1.4.5) ----
+// ---- resolver: reintento en timeout + elige mirror con 1080p (hasta 2) + piso 720 ----
 async function viaResolver(embedUrl, referer, label) {
+  const cap = qualityCap();
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
       if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", res && res.error); return null; }
-      const main = resolverStream(res.streams[0], referer, label);
-      if (!main) return null;
-      const pinned = await pinQuality(main.url, referer);
-      main.url = pinned.url;
-      if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
-      log("resolver OK", main.url.slice(0, 60));
-      return main;
+      let fallback = null;
+      const n = Math.min(res.streams.length, 2);
+      for (let i = 0; i < n; i++) {
+        const main = resolverStream(res.streams[i], referer, label);
+        if (!main) continue;
+        const pinned = await pinQuality(main.url, referer);
+        main.url = pinned.url;
+        if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
+        main._height = pinned.height;
+        if (pinned.height === cap) { log("resolver OK(cap)", main.url.slice(0, 60)); return main; }
+        if ((pinned.height === 0 || pinned.height >= MIN_HEIGHT) && !fallback) fallback = main;
+      }
+      if (fallback) { log("resolver OK", fallback.url.slice(0, 60)); return fallback; }
+      log("resolver lowq only"); return null;
     } catch (e) {
       const code = e && e.code ? e.code : "";
       log("resolver call err", code || (e && e.message));
@@ -305,20 +315,32 @@ async function viaBrowser(url, referer, label) {
   if (!hasBrowser()) return null;
   try {
     const page = await kino.browser.capture(url, { timeoutMs: 20000, headers: { Referer: referer, "User-Agent": UA }, match: "morencius\\.com|\\.m3u8" });
-    if (page && page.media && page.media[0]) { const m = page.media[0]; log("browser OK", m.url.slice(0, 55)); return { url: m.url, mime: m.mime || HLS_MIME, headers: m.headers || { Referer: referer, "User-Agent": UA }, label: (label + " · navegador").slice(0, 48) }; }
+    if (page && page.media && page.media[0]) { const m = page.media[0]; log("browser OK", m.url.slice(0, 55)); const s = { url: m.url, mime: m.mime || HLS_MIME, headers: m.headers || { Referer: referer, "User-Agent": UA }, label: (label + " · navegador").slice(0, 48) }; s._height = 0; return s; }
   } catch (e) { log("browser err", e && e.code ? e.code : e.message); }
   return null;
 }
 
-function firstValid(tasks) {
+// ---- paralelo que PREFIERE 1080p: si llega un cap lo toma ya; si no, espera GRACE
+//      por un cap antes de conformarse con el mejor fallback (720p) ----
+function firstValidPreferring(tasks, cap) {
   return new Promise((done) => {
-    let pending = tasks.length, settled = false;
+    let pending = tasks.length, settled = false, fallback = null, grace = false;
+    const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
+    const startGrace = () => {
+      if (grace) return; grace = true;
+      try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
+    };
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
-      if (res) { settled = true; done(res); return; }
-      pending -= 1; if (pending === 0) { settled = true; done(null); }
-    }).catch(() => { pending -= 1; if (pending === 0 && !settled) { settled = true; done(null); } }));
+      if (res) {
+        const h = res._height || 0;
+        if (h === cap) { settled = true; done(res); return; }
+        if (!fallback || h > (fallback._height || 0)) fallback = res;
+        startGrace();
+      }
+      pending -= 1; if (pending === 0) finish();
+    }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));
   });
 }
 
@@ -402,13 +424,13 @@ export async function episodes(ref) {
   return { series: { title: show.name||o.ti, poster: show.poster_path ? "https://image.tmdb.org/t/p/w500"+show.poster_path : undefined, backdrop: show.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+show.backdrop_path : undefined, overview: show.overview||undefined, year: String(show.first_air_date||"").slice(0,4)||undefined, rating: typeof show.vote_average==="number" ? Math.round(show.vote_average*10)/10 : undefined, ids: { tmdb: t } }, episodes: eps };
 }
 
-// ---- RESOLVE: olas paralelas ----
 export async function resolve(ref) {
   const o = unpack(ref); await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
   const isSeries = o.k === "series";
   const lang = o.lang || "LAT";
   const langLabel = LANG_LABEL[lang] || "Latino";
+  const cap = qualityCap();
 
   const boot = await Promise.all([
     (async () => { if (o.imdb) return o.imdb; const d = isSeries ? await tmdb("/tv/"+o.t+"/external_ids", {}) : await tmdb("/movie/"+o.t, {}); return d.imdb_id; })(),
@@ -424,35 +446,32 @@ export async function resolve(ref) {
   const pk = extractPedia(html);
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
-  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "key", pk.keyHex.slice(0, 12));
+  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "cap", cap, "key", pk.keyHex.slice(0, 12));
 
   const dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
   if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
 
   let stream = null;
-  // OLA 1: resolver x3 en paralelo (2 intentos c/u si timeout)
   if (resolverUp) {
-    stream = await firstValid(dec.map((x) => (async () => {
+    stream = await firstValidPreferring(dec.map((x) => (async () => {
       const s = await viaResolver(x.url, PEDIA + "/", x.label);
       if (s) s._server = x.srv.servername;
       return s;
-    })().catch(() => null)));
+    })().catch(() => null)), cap);
   }
-  // OLA 2: direct x3 en paralelo
   if (!stream) {
-    stream = await firstValid(dec.map((x) => (async () => {
+    stream = await firstValidPreferring(dec.map((x) => (async () => {
       const s = await viaDirect(x.url, PEDIA + "/", x.label);
       if (s) s._server = x.srv.servername;
       return s;
-    })().catch(() => null)));
+    })().catch(() => null)), cap);
   }
-  // OLA 3: navegador oculto, 1 intento
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {
-    const srvName = stream._server; delete stream._server;
+    delete stream._server; delete stream._height;
     stream.expiresInSeconds = 7200;
-    if (!o.p) stream.alternatives = altsFor(srvName, o, embeds, lang);
+    if (!o.p) stream.alternatives = altsFor(stream, o, embeds, lang);
     return stream;
   }
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverUp ? "Este título exige navegador web y tu TV no lo soporta. Prueba en el celular u otro título." : "Instala el plugin Kino Resolver para reproducir." });

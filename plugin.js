@@ -1,8 +1,11 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.4.0 — PelisPedia + Kino Resolver.
-// NUEVO: resolve en PARALELO (primer embed que de video gana) -> de ~90s a ~5-15s.
-// NUEVO: home con mas secciones/generos, en paralelo y cache 5 min (TV y celular).
-// Mantiene: AES-256-CBC corregido, pinQuality 1080p fijo (sin ABR), resolver p,a,c,k,e,r.
+// KinoraTv v1.4.1 — PelisPedia + desempaquetador propio + Kino Resolver.
+// NUEVO: viaUnpack (p,a,c,k,e,d) extrae el m3u8 de Vidhide/StreamWish DIRECTO,
+//   sin navegador y sin esperar timeouts del resolver (1a via, ~2-5s).
+// Orden por embed: unpack -> resolver -> fetch. Embeds en paralelo.
+// Navegador oculto solo como ULTIMO recurso (1 intento sobre /vidurl/).
+// Search global (lupa): pelis+series+anime, 40 resultados por popularidad.
+// Mantiene: AES-256-CBC corregido, pinQuality 1080p fijo, home con cache.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -181,6 +184,33 @@ function pickEmbeds(arr, lang) {
   const byName = {}; file.sortedEmbeds.forEach((s) => { byName[s.servername] = s; });
   return SERVER_ORDER.filter((n) => byName[n]).map((n) => byName[n]);
 }
+
+// ---- NUEVO: desempaquetador p,a,c,k,e,d (Dean Edwards) ----
+function unpackPE(src) {
+  const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.split\('\|'\), *(\d+), *(.*)\)\)/s.exec(String(src));
+  if (!m) return "";
+  const payload = m[1];
+  const radix = m[2] === "[]" ? 62 : parseInt(m[2], 10);
+  const symtab = m[4].split("|");
+  const ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  function unbase(s) {
+    if (radix <= 36) return parseInt(s, radix);
+    let ret = 0; const rev = String(s).split("").reverse();
+    for (let i = 0; i < rev.length; i++) { const v = ALPHA.indexOf(rev[i]); ret += Math.pow(radix, i) * (v < 0 ? 0 : v); }
+    return ret;
+  }
+  try { return payload.replace(/\b\w+\b/g, (w) => symtab[unbase(w)] || w); } catch (e) { return ""; }
+}
+function findPackedM3u8(up) {
+  if (!up) return null;
+  for (const k of ["hls4", "hls3", "hls2"]) {
+    const m = new RegExp('"' + k + '"\\s*:\\s*"(https?:[^"]+)"').exec(up);
+    if (m) return m[1].replace(/\\\//g, "/");
+  }
+  let m = /file\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/.exec(up); if (m) return m[1].replace(/\\\//g, "/");
+  m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/.exec(up); if (m) return m[0].replace(/\\\//g, "/");
+  return null;
+}
 function findM3u8(html) {
   let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/");
   m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/");
@@ -207,6 +237,21 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
+// ---- vias de resolucion ----
+async function viaUnpack(embedUrl, referer, label) {
+  const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer });
+  if (!eh) return null;
+  let m3u8 = findM3u8(eh);
+  if (!m3u8) {
+    const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(eh);
+    if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0]));
+  }
+  if (!m3u8) return null;
+  const abs = resolveUrl(embedUrl, m3u8);
+  const pinned = await pinQuality(abs, embedUrl);
+  log("unpack OK", pinned.url.slice(0, 55));
+  return { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
+}
 let _resolverUp = null;
 async function probeResolver() {
   if (_resolverUp !== null) return _resolverUp;
@@ -252,8 +297,16 @@ async function viaFetch(embedUrl, referer, label) {
   const pinned = await pinQuality(abs, embedUrl);
   return { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
 }
+function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
+async function viaBrowser(url, referer, label) {
+  if (!hasBrowser()) return null;
+  try {
+    const page = await kino.browser.capture(url, { timeoutMs: 20000, headers: { Referer: referer, "User-Agent": UA }, match: "morencius\\.com|\\.m3u8" });
+    if (page && page.media && page.media[0]) { const m = page.media[0]; log("browser OK", m.url.slice(0, 55)); return { url: m.url, mime: m.mime || HLS_MIME, headers: m.headers || { Referer: referer, "User-Agent": UA }, label: (label + " · navegador").slice(0, 48) }; }
+  } catch (e) { log("browser err", e && e.code ? e.code : e.message); }
+  return null;
+}
 
-// ---- paralelo: primer stream valido gana ----
 function firstValid(tasks) {
   return new Promise((done) => {
     let pending = tasks.length, settled = false;
@@ -280,15 +333,16 @@ function toItem(r, kindForced) {
   const year = String(r.release_date || r.first_air_date || "").slice(0, 4);
   return { id: "t"+r.id, ref: pack({ k: kind, t: r.id, ti: r.title||r.name||"", ot: r.original_title||r.original_name||"" }), title: String(r.title||r.name||"Sin título"), kind, year: year||undefined, poster: r.poster_path ? "https://image.tmdb.org/t/p/w500"+r.poster_path : undefined, backdrop: r.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+r.backdrop_path : undefined, overview: r.overview||undefined, originalTitle: r.original_title||r.original_name||undefined, rating: typeof r.vote_average==="number" ? Math.round(r.vote_average*10)/10 : undefined, ids: { tmdb: r.id }, badges: ["Latino"] };
 }
+
+// ---- LUPA GENERAL: busca en TODO el catalogo (pelis+series+anime), 40 resultados ----
 export async function search(query) {
   const q = String(query.q || "").trim(); if (!q) return [];
   const data = await tmdb("/search/multi", { query: q, include_adult: false });
-  const out = [], seen = {};
-  for (const r of data.results || []) { if ((r.media_type!=="movie"&&r.media_type!=="tv")||!r.id||seen[r.id]) continue; seen[r.id]=1; out.push(toItem(r)); }
-  return out.slice(0, 30);
+  const res = (data.results || []).filter((r) => (r.media_type === "movie" || r.media_type === "tv") && r.id);
+  res.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  return res.slice(0, 40).map((r) => toItem(r));
 }
 
-// ---- HOME expandido (mas secciones/generos) con cache ----
 const HOME_ROWS = [
   { id: "trend-movie", title: "Películas tendencia", genre: "peliculas", path: "/trending/movie/week", kind: "movie" },
   { id: "trend-tv", title: "Series tendencia", genre: "series", path: "/trending/tv/week", kind: "series" },
@@ -359,14 +413,13 @@ export async function resolve(ref) {
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
   log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "key", pk.keyHex.slice(0, 12));
-  // PARALELO: descifra+resuelve los 3 a la vez, devuelve el primero que de video
   const jobs = embeds.map((srv) => (async () => {
     const embedUrl = decryptLink(srv.link, pk.keyHex);
     if (!embedUrl) return null;
     const baseLabel = (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel;
-    let stream = null;
-    if (resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel);
-    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel);
+    let stream = await viaUnpack(embedUrl, PEDIA + "/", baseLabel);      // 1a: directo, rapido
+    if (!stream && resolverUp) stream = await viaResolver(embedUrl, PEDIA + "/", baseLabel); // 2a: resolver
+    if (!stream) stream = await viaFetch(embedUrl, PEDIA + "/", baseLabel); // 3a: fetch simple
     if (stream) stream._server = srv.servername;
     return stream;
   })().catch(() => null));
@@ -377,6 +430,9 @@ export async function resolve(ref) {
     if (!o.p) stream.alternatives = altsFor(srvName, o, embeds, lang);
     return stream;
   }
+  // ULTIMO recurso: navegador oculto sobre la pagina (1 intento)
+  const last = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
+  if (last) { last.expiresInSeconds = 7200; return last; }
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverUp ? "Ningún servidor dio video para este título en tu dispositivo. Prueba otro título u otro servidor." : "Instala el plugin Kino Resolver para reproducir." });
 }
 function altsFor(done, o, embeds, lang) {

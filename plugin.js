@@ -1,11 +1,10 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.5.2 — aplicado el CONSUMER-PLAYBOOK de Kino Resolver:
-//   * rank: ordena/descarta embeds por score del resolver (inline antes que gate).
-//   * Por embed: resolver -> si needs_browser/empty, viaDirect (unpack inline) INMEDIATO.
-//   * Errores finos: dead/unavailable = descartar sin retry; timeout = 1 retry.
-//   * headers Header[], skip kind:"bytes", subtitles del StreamSet.
-//   * userMessage sin marca del motor (Kino descarta mensajes que la mencionan).
-// Mantiene: prioridad 1080p (grace 6s) + piso 720p, AES, home 28 secciones, icono.
+// KinoraTv v1.5.3 — Anti-intermitencia: viaDirect con MIRRORS alternativos
+//   (morencius<->smoothpre<->callistanise; hglink<->vibuxer<->playerwish<->embedwish)
+//   probado ANTES del resolver, para no depender del timeout interno del resolver.
+//   El resolver queda como respaldo fuerte (2 intentos en timeout).
+// Mantiene: rank, prioridad 1080p (grace 6s) + piso 720p, AES, home 28 secciones,
+//   icono, scopedSearch, errores finos (dead/unavailable/needs_browser), subs StreamSet.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -19,6 +18,12 @@ const SERVER_ORDER = ["vidhide", "voe", "streamwish"];
 const HOME_TTL = 5 * 60 * 1000;
 const MSG_NO_RESOLVER = "Falta el motor de reproducción de servidores. Instálalo desde Ajustes → Plugins (repo del resolvedor universal de hosters) y reintenta.";
 const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu aparato no lo soporta. Prueba en el celular, otro servidor u otro título.";
+
+// familias de hosters y sus mirrors (misma logica que el resolver por dentro)
+const VIDHIDE_FAM = /morencius|vidhide|filelion|lionsflix|dhcplay|dhtpre|kravaxxa|smoothpre|dintezuvio|minochinos|callistanise/i;
+const WISH_FAM = /streamwish|strwish|embedwish|wishembed|awish|dwish|mwish|wishfast|sfastwish|flaswish|obeywish|cdnwish|asnwish|flastwish|jodwish|swhoi|swdyu|wishonly|playerwish|hlswish|iplayerhls|hlsflast|ghbrisk|cybervynx|streamhg|hlsflex|hglink|hgplaycdn|vibuxer|audinifer|yuguaab/i;
+const VIDHIDE_MIRRORS = ["morencius.com", "smoothpre.com", "callistanise.com"];
+const WISH_MIRRORS = ["vibuxer.com", "iplayerhls.com", "playerwish.com", "embedwish.com"];
 
 function log() { try { kino.log.apply(kino, arguments); } catch (e) {} }
 function pack(o) { return JSON.stringify(o); }
@@ -219,6 +224,21 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
+// ---- mirrors alternativos del mismo video (misma logica que el resolver) ----
+function mirrorUrls(url) {
+  let h; try { h = new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return []; }
+  const idm = /\/(?:embed|e|v|d)\/([A-Za-z0-9]+)/.exec(url);
+  if (!idm) return [];
+  const id = idm[1];
+  const out = [];
+  if (VIDHIDE_FAM.test(h)) {
+    for (const m of VIDHIDE_MIRRORS) { if (m !== h) { out.push("https://" + m + "/v/" + id); out.push("https://" + m + "/embed/" + id); } }
+  } else if (WISH_FAM.test(h)) {
+    for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); }
+  }
+  return out.slice(0, 4);
+}
+
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer });
@@ -238,22 +258,27 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
+// ---- via DIRECTA con mirrors: original + hasta 4 mirrors, inline sin navegador ----
 async function viaDirect(embedUrl, referer, label) {
-  const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" });
-  if (!eh) return null;
-  let m3u8 = findM3u8(eh);
-  if (!m3u8) {
-    const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(eh);
-    if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0]));
+  const urls = [embedUrl].concat(mirrorUrls(embedUrl));
+  for (const u of urls) {
+    const eh = await getText(u, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" });
+    if (!eh) continue;
+    let m3u8 = findM3u8(eh);
+    if (!m3u8) {
+      const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(eh);
+      if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0]));
+    }
+    if (!m3u8) continue;
+    const abs = resolveUrl(u, m3u8);
+    const pinned = await pinQuality(abs, u);
+    if (pinned.height > 0 && pinned.height < MIN_HEIGHT) { log("direct lowq", pinned.height); continue; }
+    log("direct OK", u.slice(0, 42), "->", pinned.url.slice(0, 42));
+    const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
+    s._height = pinned.height;
+    return s;
   }
-  if (!m3u8) return null;
-  const abs = resolveUrl(embedUrl, m3u8);
-  const pinned = await pinQuality(abs, embedUrl);
-  if (pinned.height > 0 && pinned.height < MIN_HEIGHT) { log("direct lowq", pinned.height); return null; }
-  log("direct OK", pinned.url.slice(0, 55));
-  const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
-  s._height = pinned.height;
-  return s;
+  return null;
 }
 
 let _resolverUp = null;
@@ -264,7 +289,6 @@ async function probeResolver() {
   log("resolverUp", _resolverUp);
   return _resolverUp;
 }
-// rank: ordena embeds por score del resolver y descarta los <0 (hosts malos)
 async function rankEmbeds(dec) {
   try {
     const urls = dec.map((x) => x.url);
@@ -281,7 +305,7 @@ async function rankEmbeds(dec) {
 }
 function resolverStream(s, defaultReferer, baseLabel) {
   if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null;
-  if (s.kind === "bytes") { log("skip bytes stream"); return null; } // no playable sin byteSource
+  if (s.kind === "bytes") { log("skip bytes stream"); return null; }
   const hdrs = {};
   if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); }
   if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer;
@@ -303,14 +327,10 @@ function attachSubs(stream, res) {
 }
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  for (let attempt = 0; attempt < 2; attempt++) {   // retry SOLO en timeout
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-      if (!res || !Array.isArray(res.streams) || !res.streams.length) {
-        const err = (res && res.error) || "empty";
-        log("resolver empty", err);   // dead / unavailable / needs_browser: sin retry
-        return null;
-      }
+      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
       let fallback = null;
       const n = Math.min(res.streams.length, 2);
       for (let i = 0; i < n; i++) {
@@ -492,23 +512,17 @@ export async function resolve(ref) {
   let dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
   log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "cap", cap, "key", pk.keyHex.slice(0, 12));
   if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
-  if (resolverUp) dec = await rankEmbeds(dec);   // inline primero, gate despues, malos fuera
+  if (resolverUp) dec = await rankEmbeds(dec);
 
-  let stream = null;
-  if (resolverUp) {
-    stream = await firstValidPreferring(dec.map((x) => (async () => {
-      let s = await viaResolver(x.url, PEDIA + "/", x.label);
-      if (!s) s = await viaDirect(x.url, PEDIA + "/", x.label);   // needs_browser -> unpack inline ya
-      if (s) s._server = x.srv.servername;
-      return s;
-    })().catch(() => null)), cap);
-  } else {
-    stream = await firstValidPreferring(dec.map((x) => (async () => {
-      const s = await viaDirect(x.url, PEDIA + "/", x.label);
-      if (s) s._server = x.srv.servername;
-      return s;
-    })().catch(() => null)), cap);
-  }
+  // Por embed: DIRECTO con mirrors PRIMERO (inline, sin timeout de protocolo);
+  // si falla, resolver como respaldo fuerte. Todo en paralelo entre embeds.
+  let stream = await firstValidPreferring(dec.map((x) => (async () => {
+    let s = await viaDirect(x.url, PEDIA + "/", x.label);
+    if (!s && resolverUp) s = await viaResolver(x.url, PEDIA + "/", x.label);
+    if (s) s._server = x.srv.servername;
+    return s;
+  })().catch(() => null)), cap);
+
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {

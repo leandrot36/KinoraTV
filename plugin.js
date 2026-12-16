@@ -1,10 +1,11 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.4.7 — "Paralelo suave": resolver en paralelo SOLO para los 2 mejores
-// embeds (via ganadora), resto secuencial. Arranque probe+html en paralelo.
-// viaDirect fusiona unpack+m3u8 en UN solo fetch (sin fetch duplicado).
-// Sin retry duplicado de resolver (el paralelo de 2 ya da redundancia).
+// KinoraTv v1.4.8 — PARALELISMO PLENO optimizado ("olas"):
+//   Ola1 = 3x viaResolver en paralelo INMEDIATO (via ganadora, sin unpack que retrase).
+//   Ola2 = 3x viaDirect (1 fetch: m3u8/unpack) solo si Ola1 fallo.
+//   Ola3 = 1x viaBrowser ultimo recurso.
+//   Arranque: imdb + probeResolver en paralelo.
 // Mantiene: AES corregido, pinQuality 1080p fijo, home 15 secciones cache, icono,
-//   scopedSearch global, browser ultimo recurso.
+//   scopedSearch global, alternatives lazy por servidor.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -233,7 +234,6 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
-// ---- via DIRECTA: UN solo fetch (m3u8 en claro o unpack p,a,c,k,e,d) ----
 async function viaDirect(embedUrl, referer, label) {
   const eh = await getText(embedUrl, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" });
   if (!eh) return null;
@@ -388,23 +388,24 @@ export async function episodes(ref) {
   return { series: { title: show.name||o.ti, poster: show.poster_path ? "https://image.tmdb.org/t/p/w500"+show.poster_path : undefined, backdrop: show.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+show.backdrop_path : undefined, overview: show.overview||undefined, year: String(show.first_air_date||"").slice(0,4)||undefined, rating: typeof show.vote_average==="number" ? Math.round(show.vote_average*10)/10 : undefined, ids: { tmdb: t } }, episodes: eps };
 }
 
-// ---- RESOLVE: paralelo suave (max 2) en la via ganadora, resto secuencial ----
+// ---- RESOLVE: olas paralelas ----
 export async function resolve(ref) {
   const o = unpack(ref); await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
   const isSeries = o.k === "series";
-  let imdb = o.imdb;
-  // arranque en paralelo: imdb + probe del resolver
-  const boot = await Promise.all([
-    (async () => { if (imdb) return imdb; const d = isSeries ? await tmdb("/tv/"+o.t+"/external_ids", {}) : await tmdb("/movie/"+o.t, {}); return d.imdb_id; })(),
-    probeResolver()
-  ]);
-  imdb = boot[0];
-  const resolverUp = boot[1];
-  if (!imdb) throw kino.error("not_found", "sin imdb", { userMessage: "PelisPedia no encontró el título." });
-  const path = isSeries ? "/vidurl/"+imdb+"-"+Number(o.s||1)+"x"+String(Number(o.e||1)).padStart(2,"0")+"/" : "/vidurl/"+imdb+"/";
   const lang = o.lang || "LAT";
   const langLabel = LANG_LABEL[lang] || "Latino";
+
+  // Arranque en paralelo: imdb + probe del resolver
+  const boot = await Promise.all([
+    (async () => { if (o.imdb) return o.imdb; const d = isSeries ? await tmdb("/tv/"+o.t+"/external_ids", {}) : await tmdb("/movie/"+o.t, {}); return d.imdb_id; })(),
+    probeResolver()
+  ]);
+  const imdb = boot[0];
+  const resolverUp = boot[1];
+  if (!imdb) throw kino.error("not_found", "sin imdb", { userMessage: "PelisPedia no encontró el título." });
+
+  const path = isSeries ? "/vidurl/"+imdb+"-"+Number(o.s||1)+"x"+String(Number(o.e||1)).padStart(2,"0")+"/" : "/vidurl/"+imdb+"/";
   const html = await getText(PEDIA + path, { "User-Agent": UA, "Referer": PEDIA + "/", "Accept": "text/html,application/xhtml+xml" });
   if (!html) throw kino.error("not_found", "pedia sin html", { userMessage: "PelisPedia no respondió. Reintenta." });
   const pk = extractPedia(html);
@@ -412,40 +413,38 @@ export async function resolve(ref) {
   const embeds = pickEmbeds(pk.arr, lang);
   log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverUp, "key", pk.keyHex.slice(0, 12));
 
-  // descifrar todos los embeds primero (barato, sin red)
-  const dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex) })).filter((x) => x.url);
+  // Descifrar todos (sin red, rapido)
+  const dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
   if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
 
   let stream = null;
-  // FASE A: paralelo SUAVE (max 2) con el resolver (via ganadora)
-  if (resolverUp && !stream) {
-    const head = dec.slice(0, 2);
-    if (head.length >= 1) {
-      stream = await firstValid(head.map((x) => viaResolver(x.url, PEDIA + "/", (SERVER_LABEL[x.srv.servername]||x.srv.servername) + " · " + langLabel).catch(() => null)));
-    }
-    if (!stream && dec[2]) {
-      stream = await viaResolver(dec[2].url, PEDIA + "/", (SERVER_LABEL[dec[2].srv.servername]||dec[2].srv.servername) + " · " + langLabel);
-    }
+  // OLA 1: resolver x3 en paralelo INMEDIATO (via ganadora)
+  if (resolverUp) {
+    stream = await firstValid(dec.map((x) => (async () => {
+      const s = await viaResolver(x.url, PEDIA + "/", x.label);
+      if (s) s._server = x.srv.servername;
+      return s;
+    })().catch(() => null)));
   }
-  // FASE B: respaldo directo secuencial (1 fetch c/u: m3u8 o unpack)
+  // OLA 2: direct x3 en paralelo (1 fetch c/u: m3u8 o unpack)
   if (!stream) {
-    for (const x of dec) {
-      stream = await viaDirect(x.url, PEDIA + "/", (SERVER_LABEL[x.srv.servername]||x.srv.servername) + " · " + langLabel);
-      if (stream) break;
-    }
+    stream = await firstValid(dec.map((x) => (async () => {
+      const s = await viaDirect(x.url, PEDIA + "/", x.label);
+      if (s) s._server = x.srv.servername;
+      return s;
+    })().catch(() => null)));
   }
-  // FASE C: navegador oculto, 1 intento
+  // OLA 3: navegador oculto, 1 intento
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {
+    const srvName = stream._server; delete stream._server;
     stream.expiresInSeconds = 7200;
-    if (!o.p) stream.alternatives = altsFor(stream, o, embeds, lang);
+    if (!o.p) stream.alternatives = altsFor(srvName, o, embeds, lang);
     return stream;
   }
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverUp ? "Este título exige navegador web y tu TV no lo soporta. Prueba en el celular u otro título." : "Instala el plugin Kino Resolver para reproducir." });
 }
-function altsFor(stream, o, embeds, lang) {
-  const usedUrl = stream.url;
-  return embeds.map((s) => ({ label: (SERVER_LABEL[s.servername]||s.servername) + " · " + (LANG_LABEL[lang]||lang), ref: pack(Object.assign({}, o, { p: s.servername, lang })) }))
-    .filter((a) => true);
+function altsFor(done, o, embeds, lang) {
+  return embeds.filter((s) => s.servername !== done).map((s) => ({ label: (SERVER_LABEL[s.servername]||s.servername) + " · " + (LANG_LABEL[lang]||lang), ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));
 }

@@ -1,8 +1,12 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.5.4 — VELOCIDAD: carrera direct||resolver por embed (gana el primero),
-//   viaDirect con timeout 5s/fetch y max 2 mirrors, deteccion de not_allowed (resolver
-//   bloqueado en resolves solapados) para no gastar llamadas, browser muerto se salta.
-// Mantiene: rank, prioridad 1080p (grace 6s) + piso 720p, AES, home 28 secciones, icono.
+// KinoraTv v1.5.5 —
+//   * streamHealthy(): sonda 1 byte del 1er segmento antes de elegir un stream;
+//     descarta mirrors que sirven master pero segmentos 404 (caso vibuxer).
+//   * Catalogo: + "Todas las peliculas" y "Todas las series"; reintento en-US si una
+//     fila da 0 en es-MX (evita secciones desaparecidas).
+//   * scopedSearch por ambito: all-movie->solo pelis, all-tv->solo series, otro->global.
+// Mantiene: carrera direct||resolver, timeout 5s, rank, not_allowed, prioridad 1080p
+//   (grace 6s) + piso 720p, AES, icono, browser ultimo recurso.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -11,6 +15,7 @@ const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const GRACE_MS = 6000;
 const FETCH_MS = 5000;
+const PROBE_MS = 4000;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
 const SERVER_LABEL = { vidhide: "Vidhide", voe: "Voe", streamwish: "Streamwish", doodstream: "Dood", filemoon: "Filemoon", rapidvideo: "Rapid" };
 const SERVER_ORDER = ["vidhide", "voe", "streamwish"];
@@ -224,18 +229,21 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-function mirrorUrls(url) {
-  let h; try { h = new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return []; }
-  const idm = /\/(?:embed|e|v|d)\/([A-Za-z0-9]+)/.exec(url);
-  if (!idm) return [];
-  const id = idm[1];
-  const out = [];
-  if (VIDHIDE_FAM.test(h)) {
-    for (const m of VIDHIDE_MIRRORS) { if (m !== h) { out.push("https://" + m + "/v/" + id); out.push("https://" + m + "/embed/" + id); } }
-  } else if (WISH_FAM.test(h)) {
-    for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); }
-  }
-  return out.slice(0, 2);   // max 2 mirrors (3 URLs total) para acotar tiempo
+// ---- sonda de salud: 1 byte del 1er segmento; descarta mirrors con segmentos 404 ----
+async function streamHealthy(variantUrl, referer) {
+  const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
+  if (!body) return true;                       // no pude leer: no descarto
+  if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;  // es master, ok
+  const lines = body.split(/\r?\n/); let seg = null;
+  for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
+  if (!seg) return true;
+  const abs = resolveUrl(variantUrl, seg);
+  try {
+    const r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+    const st = r && r.status;
+    if (st === 404 || st === 410) { log("segment 404", abs.slice(0, 45)); return false; }
+    return true;
+  } catch (e) { return true; }                  // error de red no descarta
 }
 
 async function pinQuality(url, referer) {
@@ -257,9 +265,23 @@ async function pinQuality(url, referer) {
   return { url: best.url, height: best.h };
 }
 
-// viaDirect: original + max 2 mirrors, timeout 5s/fetch, inline sin navegador
+function mirrorUrls(url) {
+  let h; try { h = new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return []; }
+  const idm = /\/(?:embed|e|v|d)\/([A-Za-z0-9]+)/.exec(url);
+  if (!idm) return [];
+  const id = idm[1];
+  const out = [];
+  if (VIDHIDE_FAM.test(h)) {
+    for (const m of VIDHIDE_MIRRORS) { if (m !== h) { out.push("https://" + m + "/v/" + id); out.push("https://" + m + "/embed/" + id); } }
+  } else if (WISH_FAM.test(h)) {
+    for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); }
+  }
+  return out.slice(0, 2);
+}
+
 async function viaDirect(embedUrl, referer, label) {
   const urls = [embedUrl].concat(mirrorUrls(embedUrl));
+  let firstNoHealthy = null;
   for (const u of urls) {
     const eh = await getText(u, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" }, FETCH_MS);
     if (!eh) continue;
@@ -272,11 +294,12 @@ async function viaDirect(embedUrl, referer, label) {
     const abs = resolveUrl(u, m3u8);
     const pinned = await pinQuality(abs, u);
     if (pinned.height > 0 && pinned.height < MIN_HEIGHT) { log("direct lowq", pinned.height); continue; }
-    log("direct OK", u.slice(0, 42), "->", pinned.url.slice(0, 42));
     const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
     s._height = pinned.height;
-    return s;
+    if (await streamHealthy(pinned.url, u)) { log("direct OK", u.slice(0, 42)); return s; }
+    if (!firstNoHealthy) firstNoHealthy = s;
   }
+  if (firstNoHealthy) { log("direct OK(no-healthy)"); return firstNoHealthy; }
   return null;
 }
 
@@ -288,7 +311,6 @@ async function probeResolver() {
   log("resolverUp", _resolverUp);
   return _resolverUp;
 }
-// rank: ordena y detecta not_allowed (resolver bloqueado en resolves solapados)
 async function rankEmbeds(dec) {
   try {
     const urls = dec.map((x) => x.url);
@@ -336,19 +358,25 @@ async function viaResolver(embedUrl, referer, label) {
     try {
       const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
       if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let fallback = null;
+      let best = null, anyOk = null;
       const n = Math.min(res.streams.length, 2);
       for (let i = 0; i < n; i++) {
         const main = resolverStream(res.streams[i], referer, label);
         if (!main) continue;
-        const pinned = await pinQuality(main.url, referer);
+        const ref2 = main.headers.Referer || referer;
+        const pinned = await pinQuality(main.url, ref2);
         main.url = pinned.url;
         if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
         main._height = pinned.height;
-        if (pinned.height === cap) { log("resolver OK(cap)", main.url.slice(0, 60)); return attachSubs(main, res); }
-        if ((pinned.height === 0 || pinned.height >= MIN_HEIGHT) && !fallback) fallback = main;
+        if (!(pinned.height === 0 || pinned.height >= MIN_HEIGHT)) continue;
+        const healthy = await streamHealthy(main.url, ref2);
+        if (healthy) {
+          if (pinned.height === cap) { log("resolver OK(cap)", main.url.slice(0, 60)); return attachSubs(main, res); }
+          if (!best) best = main;
+        } else if (!anyOk) anyOk = main;
       }
-      if (fallback) { log("resolver OK", fallback.url.slice(0, 60)); return attachSubs(fallback, res); }
+      if (best) { log("resolver OK", best.url.slice(0, 60)); return attachSubs(best, res); }
+      if (anyOk) { log("resolver OK(no-healthy)", anyOk.url.slice(0, 60)); return attachSubs(anyOk, res); }
       log("resolver lowq only");
       return null;
     } catch (e) {
@@ -410,11 +438,12 @@ function firstValidPreferring(tasks, cap) {
 
 async function tmdb(path, params) {
   await null;
+  const lang = (params && params.language) || "es-MX";
   if (typeof kino.tmdb === "function") { try { return await kino.tmdb(path, params || {}); } catch (e) { log("kino.tmdb:", e.message); } }
   const key = String(kino.config.get("tmdbKey") || "").trim();
   if (!key) throw kino.error("unavailable", "sin llave de TMDB", { userMessage: "Escribe tu llave de TMDB en Configurar." });
-  let url = "https://api.themoviedb.org/3" + path + "?api_key=" + encodeURIComponent(key) + "&language=es-MX";
-  if (params) for (const k in params) url += "&" + k + "=" + encodeURIComponent(params[k]);
+  let url = "https://api.themoviedb.org/3" + path + "?api_key=" + encodeURIComponent(key) + "&language=" + encodeURIComponent(lang);
+  if (params) for (const k in params) { if (k !== "language") url += "&" + k + "=" + encodeURIComponent(params[k]); }
   const r = await kino.fetch(url); if (!r.ok) throw kino.error("network", "TMDB " + r.status); return await r.json();
 }
 function toItem(r, kindForced) {
@@ -430,12 +459,24 @@ export async function search(query) {
   res.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
   return res.slice(0, 40).map((r) => toItem(r));
 }
+async function searchKind(kind, query) {
+  const q = String(query.q || "").trim(); if (!q) return [];
+  const data = await tmdb("/search/" + kind, { query: q, include_adult: false });
+  const res = (data.results || []).filter((r) => r && r.id);
+  res.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  return res.slice(0, 40).map((r) => toItem(r, kind === "tv" ? "series" : "movie"));
+}
 export async function scopedSearch(ref, query) {
   await null;
+  const r = String(ref || "");
+  if (r === "all-movie") return searchKind("movie", query);
+  if (r === "all-tv") return searchKind("tv", query);
   return search(query);
 }
 
 const HOME_ROWS = [
+  { id: "all-movie", title: "Todas las películas", genre: "peliculas", path: "/discover/movie", kind: "movie" },
+  { id: "all-tv", title: "Todas las series", genre: "series", path: "/discover/tv", kind: "series" },
   { id: "trend-movie", title: "Películas tendencia", genre: "peliculas", path: "/trending/movie/week", kind: "movie" },
   { id: "now-movie", title: "Estrenos de cine", genre: "peliculas", path: "/movie/now_playing", kind: "movie" },
   { id: "pop-movie", title: "Películas populares", genre: "peliculas", path: "/movie/popular", kind: "movie" },
@@ -471,6 +512,17 @@ const HOME_ROWS = [
   { id: "gen-scifi-tv", title: "Sci-Fi y fantasía (series)", genre: "series", path: "/discover/tv", params: { with_genres: "10765" }, kind: "series" },
   { id: "gen-western-tv", title: "Western (series)", genre: "series", path: "/discover/tv", params: { with_genres: "37" }, kind: "series" }
 ];
+async function loadRowItems(row, page) {
+  let d = await tmdb(row.path, Object.assign({ page: page }, row.params || {}));
+  let items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
+  if (!items.length) {   // reintento en en-US si es-MX no tiene resultados
+    try {
+      d = await tmdb(row.path, Object.assign({ page: page, language: "en-US" }, row.params || {}));
+      items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
+    } catch (e) {}
+  }
+  return items;
+}
 export async function home() {
   await null;
   try {
@@ -479,8 +531,7 @@ export async function home() {
   } catch (e) {}
   const results = await Promise.all(HOME_ROWS.map(async (row) => {
     try {
-      const d = await tmdb(row.path, Object.assign({ page: 1 }, row.params || {}));
-      const items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
+      const items = await loadRowItems(row, 1);
       if (!items.length) return null;
       return { id: row.id, title: row.title, genre: row.genre, ref: row.id, items: items };
     } catch (e) { log("home fila:", row.id, e.message); return null; }
@@ -494,8 +545,7 @@ export async function browse(ref, cursor) {
   const row = HOME_ROWS.find((r) => r.id === ref);
   if (!row) throw kino.error("not_found", "fila desconocida");
   const page = Math.max(1, Number(cursor || "1") || 1);
-  const d = await tmdb(row.path, Object.assign({ page: page }, row.params || {}));
-  const items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
+  const items = await loadRowItems(row, page);
   return { items: items, next: items.length === 20 ? String(page + 1) : undefined };
 }
 export async function episodes(ref) {
@@ -536,10 +586,9 @@ export async function resolve(ref) {
   if (resolverOk) {
     const rk = await rankEmbeds(dec);
     dec = rk.list;
-    resolverOk = rk.allowed;   // si not_allowed, no insistir en el resolver esta vez
+    resolverOk = rk.allowed;
   }
 
-  // CARRERA por embed: viaDirect (inline+mirrors) || viaResolver, gana el primero.
   let stream = await firstValidPreferring(dec.map((x) => (async () => {
     const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
     if (resolverOk) tasks.push(viaResolver(x.url, PEDIA + "/", x.label).catch(() => null));

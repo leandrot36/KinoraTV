@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
@@ -33,9 +33,7 @@
     { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima pedida a los servidores." },
     { "key": "quality", "label": "Calidad máxima", "type": "select", "default": "1080", "options": [
       { "value": "1080", "label": "1080p Full HD (recomendada)" },
-      { "value": "720", "label": "720p HD" },
-      { "value": "480", "label": "480p (ahorra datos)" },
-      { "value": "0", "label": "Sin límite" }
+      { "value": "720", "label": "720p HD" }
     ]},
     { "key": "tmdbKey", "label": "Llave de TMDB (solo Kino antiguo)", "type": "text", "hint": "Opcional. Los nuevos ya la tienen." }
   ]

@@ -1,9 +1,9 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.3.4 — PelisPedia + Kino Resolver.
-// FIX CRITICO: RCON[i/8 - 1] (off-by-one corrompia la expansion de clave AES-256).
-// AES-256-CBC manual corregido como metodo principal; kino.crypto de respaldo.
-// El dataLink de /vidurl/ trae los embeds CIFRADOS; los desciframos y pasamos la
-// URL del embed al resolver, que desempaqueta p,a,c,k,e,r (sin navegador oculto).
+// KinoraTv v1.3.5 — PelisPedia + Kino Resolver.
+// NUEVO: pinQuality() entrega una VARIANTE HLS FIJA (1080p/720p) en vez del master
+// adaptativo, para que el reproductor NO baje la calidad al adelantar o pegarse (sin ABR).
+// Calidad: solo 1080/720 (se quito 480). Prioridad 1080.
+// AES-256-CBC manual corregido (RCON off-by-one) + resolver p,a,c,k,e,r (sin navegador).
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -56,7 +56,14 @@ function b64decode(s) {
   return out;
 }
 
-// ---- SHA-256 (tabla K verificada) ----
+// ---- calidad: solo 720 o 1080 (se quito 480 y "sin limite") ----
+function qualityCap() {
+  let cap = Number(kino.config.get("quality") || "1080") || 0;
+  if (cap < 720 || cap > 1080) cap = 1080;
+  return cap;
+}
+
+// ---- SHA-256 ----
 const SHA_K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
 function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
 function sha256(bytes) {
@@ -76,7 +83,7 @@ function sha256(bytes) {
   const out = []; for (let t = 0; t < 8; t++) out.push((H[t]>>>24)&255,(H[t]>>>16)&255,(H[t]>>>8)&255,H[t]&255); return out;
 }
 
-// ---- AES-256-CBC manual CORREGIDO ----
+// ---- AES-256-CBC (RCON corregido) ----
 const SBOX = [0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16];
 const RBOX = (function(){ const r = new Array(256); for (let i = 0; i < 256; i++) r[SBOX[i]] = i; return r; })();
 const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36];
@@ -86,7 +93,7 @@ function expandKey(key) {
   const w = []; for (let i = 0; i < 8; i++) w.push([key[4*i]&255,key[4*i+1]&255,key[4*i+2]&255,key[4*i+3]&255]);
   for (let i = 8; i < 60; i++) {
     let t = w[i-1].slice();
-    if (i % 8 === 0) { t = [SBOX[t[1]]&255,SBOX[t[2]]&255,SBOX[t[3]]&255,SBOX[t[0]]&255]; t[0] ^= RCON[i/8 - 1]; } // FIX off-by-one
+    if (i % 8 === 0) { t = [SBOX[t[1]]&255,SBOX[t[2]]&255,SBOX[t[3]]&255,SBOX[t[0]]&255]; t[0] ^= RCON[i/8 - 1]; }
     else if (i % 8 === 4) { t = [SBOX[t[0]]&255,SBOX[t[1]]&255,SBOX[t[2]]&255,SBOX[t[3]]&255]; }
     w[i] = [w[i-8][0]^t[0],w[i-8][1]^t[1],w[i-8][2]^t[2],w[i-8][3]^t[3]];
   }
@@ -120,36 +127,28 @@ function aesCbcDecrypt(data, iv, w) {
   let pad = out[out.length-1]; if (pad < 1 || pad > 16) pad = 0;
   return out.slice(0, out.length - pad);
 }
-
 function deriveKeyHex(challenge, salt) {
   if (kino.crypto && typeof kino.crypto.hash === "function") {
     try {
       const hex = String(kino.crypto.hash("sha256", challenge + salt, { outputEncoding: "hex" })).toLowerCase();
-      if (/^[0-9a-f]{64}$/.test(hex)) { log("key via kino.crypto"); return hex; }
+      if (/^[0-9a-f]{64}$/.test(hex)) return hex;
     } catch (e) { log("crypto.hash err", e.message); }
   }
-  const hex = bytesToHex(sha256(strToBytes(challenge + salt)));
-  log("key via manual sha256", hex.slice(0, 16));
-  return hex;
+  return bytesToHex(sha256(strToBytes(challenge + salt)));
 }
-
-// ---- descifrar: MANUAL corregido PRIMERO, kino.crypto de respaldo ----
 function decryptLink(b64, keyHex) {
   const raw = b64decode(b64);
   if (!raw || raw.length < 32) { log("b64 short", raw && raw.length); return null; }
   const ivBytes = raw.slice(0, 16);
   const ctBytes = raw.slice(16);
-  // 1) manual corregido
   const w = expandKey(hexToBytes(keyHex));
   if (w) {
     try {
       const plain = aesCbcDecrypt(ctBytes, ivBytes, w);
       const s = bytesToStr(plain).replace(/`/g, "").trim();
       if (/^https?:\/\//i.test(s)) { log("manual OK", s.slice(0, 55)); return s; }
-      log("manual not url", s.slice(0, 20));
     } catch (e) { log("manual err", e.message); }
   }
-  // 2) kino.crypto respaldo
   if (kino.crypto && typeof kino.crypto.decrypt === "function") {
     try {
       const plain = String(kino.crypto.decrypt("aes-256-cbc", {
@@ -158,7 +157,6 @@ function decryptLink(b64, keyHex) {
       }));
       const s = plain.replace(/`/g, "").trim();
       if (/^https?:\/\//i.test(s)) { log("kino.crypto OK", s.slice(0, 55)); return s; }
-      log("kino.crypto not url", s.slice(0, 20));
     } catch (e) { log("kino.crypto err", e && e.message ? e.message : e); }
   }
   return null;
@@ -196,6 +194,26 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
+// ---- NUEVO: fijar variante HLS (sin ABR) para que NO baje la calidad ----
+async function pinQuality(url, referer) {
+  const cap = qualityCap();
+  const body = await getText(url, { "User-Agent": UA, "Referer": referer });
+  if (!body) return { url: url, height: 0 };
+  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0 }; // ya es variante fija
+  const lines = body.split(/\r?\n/); let best = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
+    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
+    if (!next || next.indexOf("#") === 0) continue;
+    const h = res ? Number(res[2]) : 0;
+    if (h > cap) continue;
+    if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
+  }
+  if (!best) return { url: url, height: 0 };
+  log("pinned", best.h + "p", best.url.slice(0, 50));
+  return { url: best.url, height: best.h };
+}
+
 let _resolverUp = null;
 async function probeResolver() {
   if (_resolverUp !== null) return _resolverUp;
@@ -216,7 +234,6 @@ function resolverStream(s, defaultReferer, baseLabel) {
   if (mime) stream.mime = mime;
   let label = baseLabel;
   if (s.server) label += " · " + (SERVER_LABEL[String(s.server).toLowerCase()] || s.server);
-  if (s.quality) label += " · " + s.quality;
   stream.label = label.slice(0, 48);
   if (Array.isArray(s.subtitles) && s.subtitles.length) stream.subtitles = s.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" }));
   return stream;
@@ -227,9 +244,9 @@ async function viaResolver(embedUrl, referer, label) {
     if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", res && res.error); return null; }
     const main = resolverStream(res.streams[0], referer, label);
     if (!main) return null;
-    const alts = [];
-    for (let i = 1; i < res.streams.length && alts.length < 7; i++) { const s = resolverStream(res.streams[i], referer, label); if (s) alts.push(s); }
-    if (alts.length) main.alternatives = alts;
+    const pinned = await pinQuality(main.url, referer); // fija 1080p, sin ABR
+    main.url = pinned.url;
+    if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
     log("resolver OK", main.url.slice(0, 60));
     return main;
   } catch (e) { log("resolver call err", e && e.code ? e.code : e.message); return null; }
@@ -239,20 +256,8 @@ async function viaFetch(embedUrl, referer, label) {
   if (!eh) return null;
   const m = findM3u8(eh); if (!m) return null;
   const abs = resolveUrl(embedUrl, m);
-  const cap = Number(kino.config.get("quality") || "1080") || 0;
-  const body = await getText(abs, { "User-Agent": UA, "Referer": embedUrl });
-  let url = abs, height = 0;
-  if (body) {
-    const lines = body.split(/\r?\n/); let best = null;
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
-      const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
-      if (!next || next.indexOf("#") === 0) continue;
-      const h = res ? Number(res[2]) : 0; if (cap > 0 && h > cap) continue; if (!best || h > best.h) best = { h, url: resolveUrl(abs, next) };
-    }
-    if (best) { url = best.url; height = best.h; }
-  }
-  return { url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: label + (height ? " · " + height + "p" : "") };
+  const pinned = await pinQuality(abs, embedUrl); // fija variante
+  return { url: pinned.url, mime: HLS_MIME, headers: { Referer: embedUrl, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
 }
 
 async function tmdb(path, params) {

@@ -1,21 +1,20 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.3 —
-//   * Espera dinamica: si el mejor candidato es 720-muxed, espera 7s por un 1080;
-//     si es master+audio, espera 3s; si llega 1080-muxed, entrega AL INSTANTE.
-//     (Recupera 1080 en titulos cuyo 1080 llega unos segundos despues, ej La Odisea.)
-//   * Sin retry duplicado al resolver (3 llamadas paralelas, no 6) => menos saturacion,
-//     menos timeouts, y la PRIMERA apertura falla menos.
-// Mantiene: audio separado->master completo (audio), muxed->variante 1080 fija (sin ABR),
-//   descarte <720, rank, not_allowed, carrera direct||resolver, sonda 404 solo en direct,
-//   AES, home 30 secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.6.4 — REGLA DE ESPERA CORREGIDA:
+//   * 1080p fijo muxed => entrega INMEDIATA.
+//   * Cualquier candidato inferior (master+audio o 720 fijo) => espera hasta 7s por un
+//     1080 fijo antes de conformarse. Esto evita el 480 (master ABR) en Swapped y el
+//     720 prematuro en Odisea/Batman, sin retrasar cuando el 1080 llega primero.
+// Mantiene: audio separado->master completo (audio), muxed->variante fija (sin ABR),
+//   descarte <720 en variantes, 3 llamadas al resolver (sin retry duplicado), rank,
+//   not_allowed, carrera direct||resolver, sonda 404 solo en direct, AES, home 30
+//   secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const GRACE_SHORT_MS = 3000;
-const GRACE_LONG_MS = 7000;
+const GRACE_MS = 7000;
 const FETCH_MS = 4000;
 const PROBE_MS = 3000;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -369,7 +368,6 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// 1 solo intento por embed (los 3 embeds paralelos ya dan redundancia; menos saturacion)
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
   try {
@@ -433,26 +431,23 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// Espera dinamica: 7s si el mejor actual es 720-muxed (esperando un 1080),
-// 3s si es master+audio; 1080-muxed se entrega al instante.
+// v1.6.4: 1080-muxed => inmediato. Cualquier inferior => espera GRACE (7s) por el ideal.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null, graceStarted = false;
+    let pending = tasks.length, settled = false, fallback = null, grace = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
-    const startGrace = (res) => {
-      if (graceStarted) return; graceStarted = true;
-      const h = res._height || 0; const mux = res._muxed !== false;
-      const dur = (mux && h > 0 && h < cap) ? GRACE_LONG_MS : GRACE_SHORT_MS;
-      try { kino.sleep(dur).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
+    const startGrace = () => {
+      if (grace) return; grace = true;
+      try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
     };
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {
         if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
-        startGrace(res);
+        startGrace();
       }
       pending -= 1; if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));

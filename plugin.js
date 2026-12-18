@@ -1,13 +1,12 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.11 —
-//   * Sonda de salud CONFIRMADA: 404 con Range se re-verifica sin Range (evita falsos
-//     negativos que dejaban a Simpson/Odisea sin stream o en 720).
-//   * viaResolver NUNCA devuelve null si hay algun candidato: orden de retorno
-//     1080-muxed sano > muxed sano > master+audio > 1080-muxed unhealthy > muxed unhealthy.
-//   * Reintento del resolver tambien en error "network" (transitorio).
-// Mantiene: alternatives respetan servidor (o.p), no conformarse con master temprano
-//   (grace 7s), descarte <720, rank, not_allowed, carrera direct||resolver, AES,
-//   home 30 secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.6.12 — ORDEN DE ELECCION CORREGIDO en viaResolver:
+//   1080-muxed sano > muxed sano > 1080-muxed NO confirmado > muxed NO confirmado >
+//   master+audio. Antes el master+audio (ABR->720 en este TV) ganaba por encima de un
+//   1080-muxed no confirmado, dejando a Odisea/Batman en 720; el reproductor de Kino
+//   lee esos CDNs mejor que la sonda, asi que el 1080 no confirmado debe preferirse.
+// Mantiene: sonda confirmada sin Range, fallback nunca-sin-stream, retry timeout/network,
+//   alternatives respetan servidor (o.p), grace 7s por ideal, descarte <720, rank,
+//   not_allowed, carrera direct||resolver, AES, home 30 secciones, icono, scopedSearch.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -230,7 +229,6 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// Sonda CONFIRMADA: 404 con Range => re-verificar sin Range antes de descartar
 async function streamHealthy(variantUrl, referer) {
   const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
   if (!body) return true;
@@ -373,8 +371,7 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// v1.6.11: nunca null si hay candidato; orden: 1080-muxed sano > muxed sano >
-//   master+audio > 1080-muxed unhealthy > muxed unhealthy. Retry en timeout y network.
+// v1.6.12: orden = capMuxHealthy > muxHealthy > capMuxAny > muxAny > masterAny
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -401,12 +398,12 @@ async function viaResolver(embedUrl, referer, label) {
           masterAny = entry;
         }
       }
-      const pick = capMuxHealthy || muxHealthy || masterAny || capMuxAny || muxAny;
+      const pick = capMuxHealthy || muxHealthy || capMuxAny || muxAny || masterAny;
       if (pick) {
         const tag = pick === capMuxHealthy ? "cap,muxed"
           : pick === muxHealthy ? "muxed"
-          : pick === masterAny ? "master+audio"
-          : pick === capMuxAny ? "cap,muxed(unhealthy)" : "muxed(unhealthy)";
+          : pick === capMuxAny ? "cap,muxed(sin-confirmar)"
+          : pick === muxAny ? "muxed(sin-confirmar)" : "master+audio";
         log("resolver OK(" + tag + ")", pick.main.url.slice(0, 55));
         return attachSubs(pick.main, pick.res);
       }

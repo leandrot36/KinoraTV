@@ -1,22 +1,19 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.6 — NO CONFORMARSE CON MASTER TEMPRANO (restaura 1080+audio):
-//   * Si llega un master+audio (Voe), NO se entrega de inmediato: se espera a que
-//     terminen TODAS las vias, porque un stream multiplexado 1080+audio
-//     (StreamWish/Vibuxer/PlayerWish) suele llegar mas tarde. Ese es el que da
-//     "1080 estable con audio" como en las versiones buenas.
-//   * Grace 7s SOLO para mejorar un 720-muxed a 1080-muxed.
-//   * 1080-muxed => entrega inmediata. Master+audio => ultimo recurso (audio garantizado).
-//   * Variantes <720 descartadas (480 no existe).
-// Mantiene: 3 llamadas resolver (sin retry dup), rank, not_allowed, carrera
-//   direct||resolver, sonda 404 solo en direct, AES, home 30 secciones, icono,
-//   scopedSearch por ambito, budget de timeouts.
+// KinoraTv v1.6.7 — RESTAURA LA PACIENCIA QUE PRODUCIA 1080:
+//   * viaResolver con REINTENTO en timeout (el 2o intento es el que suele traer el
+//     stream 1080 multiplexado con audio; quitarlo en 1.6.3 causo el "rapido pero 720").
+//   * firstValidPreferring SIN grace: espera a que terminen TODAS las vias; un
+//     1080-muxed se entrega al instante apenas llega; al final, si no hubo 1080-muxed,
+//     se usa el mejor disponible (720-muxed fijo > master+audio).
+//   * Variantes <720 descartadas; master+audio solo como ultimo recurso (sin ABR preferido).
+// Mantiene: rank, not_allowed, carrera direct||resolver, sonda 404 solo en direct,
+//   AES, home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const GRACE_MS = 7000;
 const FETCH_MS = 4000;
 const PROBE_MS = 3000;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -370,34 +367,38 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
+// REINTENTO restaurado: el 2o intento tras timeout es el que suele traer el 1080 muxed
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  try {
-    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-    let bestMux = null, bestMaster = null;
-    const n = Math.min(res.streams.length, 2);
-    for (let i = 0; i < n; i++) {
-      const base = resolverStream(res.streams[i], referer, label);
-      if (!base) continue;
-      const ref2 = base.headers.Referer || referer;
-      const pinned = await pinQuality(base.url, ref2);
-      if (!pinned) continue;
-      const main = streamFromPinned(pinned, ref2, label, base);
-      if (pinned.muxed) {
-        if (pinned.height === cap) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
-        if (!bestMux) bestMux = main;
-      } else if (!bestMaster) bestMaster = main;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
+      let bestMux = null, bestMaster = null;
+      const n = Math.min(res.streams.length, 2);
+      for (let i = 0; i < n; i++) {
+        const base = resolverStream(res.streams[i], referer, label);
+        if (!base) continue;
+        const ref2 = base.headers.Referer || referer;
+        const pinned = await pinQuality(base.url, ref2);
+        if (!pinned) continue;
+        const main = streamFromPinned(pinned, ref2, label, base);
+        if (pinned.muxed) {
+          if (pinned.height === cap) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
+          if (!bestMux) bestMux = main;
+        } else if (!bestMaster) bestMaster = main;
+      }
+      if (bestMux) { log("resolver OK(muxed)", bestMux.url.slice(0, 60)); return attachSubs(bestMux, res); }
+      if (bestMaster) { log("resolver OK(master+audio)", bestMaster.url.slice(0, 60)); return attachSubs(bestMaster, res); }
+      log("resolver lowq only");
+      return null;
+    } catch (e) {
+      const code = e && e.code ? e.code : "";
+      log("resolver call err", code || (e && e.message));
+      if (code !== "timeout") return null;
     }
-    if (bestMux) { log("resolver OK(muxed)", bestMux.url.slice(0, 60)); return attachSubs(bestMux, res); }
-    if (bestMaster) { log("resolver OK(master+audio)", bestMaster.url.slice(0, 60)); return attachSubs(bestMaster, res); }
-    log("resolver lowq only");
-    return null;
-  } catch (e) {
-    const code = e && e.code ? e.code : "";
-    log("resolver call err", code || (e && e.message));
-    return null;
   }
+  return null;
 }
 let _browserDead = false;
 function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
@@ -433,25 +434,19 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.6.6: 1080-muxed => inmediato. 720-muxed => grace 7s por el 1080-muxed.
-// master+audio => NO conformarse: esperar a que terminen TODOS los jobs (un muxed
-// 1080+audio puede llegar tarde); solo si nadie da muxed, se usa el master.
+// SIN grace: espera a que terminen TODAS las vias. Un 1080-muxed corta la espera al
+// instante; si nunca llega, se usa el mejor disponible al final (720-muxed > master).
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null, grace = false;
+    let pending = tasks.length, settled = false, fallback = null;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
-    const startGrace = () => {
-      if (grace) return; grace = true;
-      try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
-    };
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {
         if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
-        if (res._muxed !== false) startGrace();
       }
       pending -= 1; if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));

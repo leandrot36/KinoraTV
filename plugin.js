@@ -1,20 +1,19 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.1 — ESTANDAR 1080p RESTAURADO Y GARANTIZADO:
-//   * pinQuality SIEMPRE entrega la variante fija <=cap (1080), incluso en masters con
-//     audio separado => sin ABR => nunca baja a 480/720, ni al iniciar/adelantar/pegarse.
-//   * En masters con audio separado, INTENTA adjuntar audioTracks (bonus; si el TV no
-//     los toma, el video 1080 no se pierde).
-//   * ELIMINADO byteSource/master sintetizado/toggle master1080 (dio http=502 en este
-//     Kino: el proxy interno no sirvio el master).
-// Mantiene: budget 22s, grace 4s, timeouts 4s/3s, 1 mirror, rank, not_allowed, carrera
-//   direct||resolver, sonda segmentos 404, descarte <720, AES, home 30 secciones, icono.
+// KinoraTv v1.6.2 — VUELVE A LO ESTABLE (1.5.9) + MAS RAPIDO:
+//   * Audio separado -> master COMPLETO (audio garantizado; tu TV no parsea audioTracks
+//     y byteSource dio 502, asi que no se usan).
+//   * Audio multiplexado -> variante 1080p FIJA (sin ABR, sin 480).
+//   * Sin sonda de salud en la via resolver (ahorra ~5-10s); se mantiene en viaDirect.
+//   * Preferencia: 1080-muxed > 720-muxed > master-crudo; grace 3s.
+// Mantiene: budget 22s, timeouts 4s/3s, 1 mirror, rank, not_allowed, carrera
+//   direct||resolver, descarte <720 en variantes, AES, home 30 secciones, icono.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const GRACE_MS = 4000;
+const GRACE_MS = 3000;
 const FETCH_MS = 4000;
 const PROBE_MS = 3000;
 const RESOLVE_BUDGET_MS = 22000;
@@ -247,31 +246,16 @@ async function streamHealthy(variantUrl, referer) {
   } catch (e) { return true; }
 }
 
-// extrae pistas de audio externas (intento de audio en masters multi-idioma)
-function parseAudioTracks(body, baseUrl, referer) {
-  const out = [];
-  const re = /#EXT-X-MEDIA:([^\r\n]+)/g;
-  let m;
-  while ((m = re.exec(body))) {
-    const a = m[1];
-    if (!/TYPE=AUDIO/.test(a)) continue;
-    const uri = /URI="([^"]+)"/.exec(a);
-    if (!uri) continue;
-    const lang = (/LANGUAGE="([^"]+)"/.exec(a) || [])[1];
-    const name = (/NAME="([^"]+)"/.exec(a) || [])[1];
-    out.push({ url: resolveUrl(baseUrl, uri[1]), lang: lang || "es", label: name || "Audio", headers: { "Referer": referer, "User-Agent": UA } });
-  }
-  return out.length ? out : null;
-}
-
-// pinQuality v1.6.1: SIEMPRE variante fija <=cap (1080), nunca master crudo (sin ABR),
-// nunca <720; adjunta audioTracks si el master tiene audio separado (intento).
+// pinQuality v1.6.2: separados -> master completo (audio); muxed -> variante fija <=cap.
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
   if (!body) return { url: url, height: 0, muxed: true };
   if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
-  const audioTracks = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body) ? parseAudioTracks(body, url, referer) : null;
+  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
+    log("master con audio separado: se entrega master (audio garantizado)");
+    return { url: url, height: 0, muxed: false };
+  }
   const lines = body.split(/\r?\n/); let best = null;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
@@ -283,8 +267,8 @@ async function pinQuality(url, referer) {
   }
   if (!best) return { url: url, height: 0, muxed: true };
   if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }
-  log("pinned", best.h + "p", audioTracks ? ("+audioTracks " + audioTracks.length) : "", best.url.slice(0, 45));
-  return { url: best.url, height: best.h, muxed: true, audioTracks: audioTracks };
+  log("pinned", best.h + "p", best.url.slice(0, 50));
+  return { url: best.url, height: best.h, muxed: true };
 }
 
 function mirrorUrls(url) {
@@ -308,7 +292,6 @@ function streamFromPinned(pinned, referer, label, baseStream) {
   if (!s.mime) s.mime = HLS_MIME;
   if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA };
   if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48);
-  if (pinned.audioTracks) s.audioTracks = pinned.audioTracks;
   s._height = pinned.height;
   s._muxed = pinned.muxed;
   return s;
@@ -386,6 +369,7 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
+// viaResolver SIN sonda de salud (el resolver ya valida) => mas rapido
 async function viaResolver(embedUrl, referer, label, deadline) {
   const cap = qualityCap();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -393,7 +377,7 @@ async function viaResolver(embedUrl, referer, label, deadline) {
     try {
       const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
       if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let best = null, anyOk = null;
+      let bestMux = null, bestMaster = null;
       const n = Math.min(res.streams.length, 2);
       for (let i = 0; i < n; i++) {
         const base = resolverStream(res.streams[i], referer, label);
@@ -402,14 +386,13 @@ async function viaResolver(embedUrl, referer, label, deadline) {
         const pinned = await pinQuality(base.url, ref2);
         if (!pinned) continue;
         const main = streamFromPinned(pinned, ref2, label, base);
-        const healthy = await streamHealthy(main.url, ref2);
-        if (healthy) {
-          if (pinned.height === cap) { log("resolver OK(cap)", main.url.slice(0, 55)); return attachSubs(main, res); }
-          if (!best) best = main;
-        } else if (!anyOk) anyOk = main;
+        if (pinned.muxed) {
+          if (pinned.height === cap) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
+          if (!bestMux) bestMux = main;
+        } else if (!bestMaster) bestMaster = main;
       }
-      if (best) { log("resolver OK", best.url.slice(0, 60)); return attachSubs(best, res); }
-      if (anyOk) { log("resolver OK(no-healthy)", anyOk.url.slice(0, 60)); return attachSubs(anyOk, res); }
+      if (bestMux) { log("resolver OK(muxed)", bestMux.url.slice(0, 60)); return attachSubs(bestMux, res); }
+      if (bestMaster) { log("resolver OK(master+audio)", bestMaster.url.slice(0, 60)); return attachSubs(bestMaster, res); }
       log("resolver lowq only");
       return null;
     } catch (e) {
@@ -448,13 +431,14 @@ function firstAny(tasks) {
   });
 }
 function scoreOf(res, cap) {
-  const h = res._height || 0;
+  const h = res._height || 0; const mux = res._muxed !== false;
   let s = 0;
   if (h === cap) s += 4; else if (h >= MIN_HEIGHT) s += 2; else if (h === 0) s += 1;
+  if (mux) s += 1;
   return s;
 }
 function firstValidPreferring(tasks, cap) {
-  const IDEAL = 4;
+  const IDEAL = 5;
   return new Promise((done) => {
     let pending = tasks.length, settled = false, fallback = null, grace = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };

@@ -1,11 +1,13 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.5.7 — OPTIMIZACION sin romper:
-//   * Presupuesto de 22s para el retry del resolver (acota peor caso ~45s -> ~20-24s).
-//   * Timeouts fetch 4s / sonda 3s; 1 mirror en viaDirect; grace 1080p 4s.
-//   * Prefiere streams "muxed" (variante fija, sin ABR) sobre master con audio
-//     separado cuando hay alternativa => mas fluidez; master solo si es unica via con audio.
-// Mantiene: carrera direct||resolver, sonda segmentos 404, rank, not_allowed,
-//   prioridad 1080p + piso 720p, AES, home 30 secciones paginadas, icono, scopedSearch.
+// KinoraTv v1.5.8 — 1080p FIJO + AUDIO garantizado:
+//   * Master con audio separado -> entrega la VARIANTE de video cap (1080, sin ABR)
+//     y las rendiciones de audio como stream.audioTracks (video fijo + audio).
+//   * Nunca entrega variantes <720p (480 descartado => pinQuality retorna null y se
+//     prueba otro stream/servidor).
+//   * Fallback: master crudo solo si no se pueden parsear audios/variantes.
+// Mantiene: budget 22s retry resolver, timeouts 4s/3s, grace 4s, preferir muxed,
+//   carrera direct||resolver, sonda segmentos 404, rank, not_allowed, AES, home 30
+//   secciones paginadas, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -245,26 +247,51 @@ async function streamHealthy(variantUrl, referer) {
   } catch (e) { return true; }
 }
 
-// pinQuality: devuelve { url, height, muxed }. muxed=false => master con audio separado.
+// ---- parsea master: variantes de video + rendiciones de audio ----
+function parseMaster(body, baseUrl) {
+  const audios = [];
+  const reMedia = /#EXT-X-MEDIA:([^\r\n]+)/g;
+  let m;
+  while ((m = reMedia.exec(body))) {
+    const attrs = m[1];
+    if (!/TYPE=AUDIO/.test(attrs)) continue;
+    const uri = /URI="([^"]+)"/.exec(attrs);
+    if (!uri) continue;
+    const lang = (/LANGUAGE="([^"]+)"/.exec(attrs) || [])[1];
+    const name = (/NAME="([^"]+)"/.exec(attrs) || [])[1];
+    audios.push({ url: resolveUrl(baseUrl, uri[1]), lang: lang || "es", label: name || "Audio" });
+  }
+  const vars = [];
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
+    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]);
+    const next = lines[i + 1];
+    if (!next || next.indexOf("#") === 0) continue;
+    vars.push({ h: res ? Number(res[2]) : 0, url: resolveUrl(baseUrl, next) });
+  }
+  return { audios: audios, vars: vars };
+}
+
+// ---- pinQuality v1.5.8: variante cap FIJA + audioTracks; nunca <720 ----
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
   if (!body) return { url: url, height: 0, muxed: true };
-  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
-  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
-    log("master con audio separado: se entrega master (preserva audio)");
-    return { url: url, height: 0, muxed: false };
+  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true }; // variante directa
+  const parsed = parseMaster(body, url);
+  const hasAudio = parsed.audios.length > 0;
+  let best = null;
+  for (const v of parsed.vars) { if (v.h > cap) continue; if (!best || v.h > best.h) best = v; }
+  if (!best) return { url: url, height: 0, muxed: !hasAudio };
+  if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }   // 480 NO existe
+  if (hasAudio) {
+    log("pinned", best.h + "p + audioTracks", parsed.audios.length, best.url.slice(0, 40));
+    return {
+      url: best.url, height: best.h, muxed: true,
+      audioTracks: parsed.audios.map((a) => ({ url: a.url, lang: a.lang, label: a.label, headers: { "Referer": referer, "User-Agent": UA } }))
+    };
   }
-  const lines = body.split(/\r?\n/); let best = null;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
-    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
-    if (!next || next.indexOf("#") === 0) continue;
-    const h = res ? Number(res[2]) : 0;
-    if (h > cap) continue;
-    if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
-  }
-  if (!best) return { url: url, height: 0, muxed: true };
   log("pinned", best.h + "p", best.url.slice(0, 50));
   return { url: best.url, height: best.h, muxed: true };
 }
@@ -280,7 +307,7 @@ function mirrorUrls(url) {
   } else if (WISH_FAM.test(h)) {
     for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); }
   }
-  return out.slice(0, 1);   // 1 mirror (2 URLs total) para acotar tiempo
+  return out.slice(0, 1);
 }
 
 async function viaDirect(embedUrl, referer, label) {
@@ -297,9 +324,10 @@ async function viaDirect(embedUrl, referer, label) {
     if (!m3u8) continue;
     const abs = resolveUrl(u, m3u8);
     const pinned = await pinQuality(abs, u);
-    if (pinned.height > 0 && pinned.height < MIN_HEIGHT) { log("direct lowq", pinned.height); continue; }
+    if (!pinned) continue;
     const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
     s._height = pinned.height; s._muxed = pinned.muxed;
+    if (pinned.audioTracks) s.audioTracks = pinned.audioTracks;
     if (await streamHealthy(pinned.url, u)) { log("direct OK", u.slice(0, 42)); return s; }
     if (!firstNoHealthy) firstNoHealthy = s;
   }
@@ -356,7 +384,6 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// viaResolver con PRESUPUESTO: el 2o intento solo si vamos dentro del budget global
 async function viaResolver(embedUrl, referer, label, deadline) {
   const cap = qualityCap();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -371,10 +398,11 @@ async function viaResolver(embedUrl, referer, label, deadline) {
         if (!main) continue;
         const ref2 = main.headers.Referer || referer;
         const pinned = await pinQuality(main.url, ref2);
+        if (!pinned) continue;
         main.url = pinned.url;
         if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
         main._height = pinned.height; main._muxed = pinned.muxed;
-        if (!(pinned.height === 0 || pinned.height >= MIN_HEIGHT)) continue;
+        if (pinned.audioTracks) main.audioTracks = pinned.audioTracks;
         const healthy = await streamHealthy(main.url, ref2);
         if (healthy) {
           if (pinned.height === cap && pinned.muxed) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
@@ -427,9 +455,8 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// prefiere (cap + muxed) inmediato; si no, espera grace por uno ideal y sino el mejor
 function firstValidPreferring(tasks, cap) {
-  const IDEAL = 5; // cap(4)+muxed(1)
+  const IDEAL = 5;
   return new Promise((done) => {
     let pending = tasks.length, settled = false, fallback = null, grace = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };

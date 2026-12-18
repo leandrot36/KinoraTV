@@ -1,27 +1,25 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.3 —
-//   * TOPE DE ESPERA 15s en firstValidPreferring: si el 1080-muxed ideal no llega en
-//     15s se entrega el mejor fallback ya disponible (master con audio o muxed 720),
-//     porque los CDN rotativos (vibuxer/premilkyway/...) caducan tokens y un "ideal"
-//     que llega tarde nace muerto => "cargando video" infinito. Dentro de 15s el
-//     ideal sigue ganando (fresco).
-//   * Etiquetas SEGURAS: ningun menu/alternative muestra "undefined" (SERVER_LABEL ->
-//     nombre crudo -> "Servidor"; LANG_LABEL -> "Latino").
-//   * Fuentes: primarios + nombres que el resolver documenta como inline + gate al
-//     final + desconocidos (tope 8); alternatives hasta 8 y respetan o.p.
-// Mantiene: variante fija <=cap y >=720 (nunca 480), sonda 404 confirmada en muxed,
-//   master multi-idioma como ultimo recurso CON audio, carrera direct||resolver,
-//   rank, not_allowed, retry timeout/network, AES propio, home 30 secciones, icono.
+// KinoraTv v1.7.4 — FIX CRITICO: kino.sleep esta capado a 5000ms (contract.json),
+//   asi que grace(7s) y deadline(15s) de 1.7.3 NUNCA corrian. Ahora sleepMs() encadena
+//   tramos <=5s: grace 6s y deadline 18s REALES.
+//   * deadline 18s: si hay fallback (master con audio o muxed) y pasa el tope, se
+//     entrega YA (stream mas fresco, menos "cargando video" por CDN lento).
+//   * grace 6s: para mejorar un 720-muxed a 1080-muxed.
+//   * Timeouts de fetch/sonda recortados (3.5s/2.5s) => menos latencia, tokens mas frescos.
+// Mantiene: 1080-muxed fijo con audio cuando existe; master multi-idioma (audio) como
+//   ultimo recurso; sonda 404 confirmada; alternatives respetan servidor (o.p) y hasta 8;
+//   rank, not_allowed, carrera direct||resolver, retry timeout/network, descarte <720,
+//   AES propio, home 30 secciones, icono, scopedSearch por ambito, sin byteSource/toggles.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const GRACE_MS = 7000;
-const RESOLVE_DEADLINE_MS = 15000;
-const FETCH_MS = 4000;
-const PROBE_MS = 3000;
+const GRACE_MS = 6000;
+const RESOLVE_DEADLINE_MS = 18000;
+const FETCH_MS = 3500;
+const PROBE_MS = 2500;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 4;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -34,6 +32,20 @@ const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu apar
 
 function serverLabel(name) { return SERVER_LABEL[name] || (name ? String(name) : "Servidor"); }
 function langLabelOf(lang) { return LANG_LABEL[lang] || "Latino"; }
+// kino.sleep esta capado a 5000ms: encadenar tramos para esperas largas
+function sleepMs(ms) {
+  return new Promise((res) => {
+    let left = ms;
+    const step = () => {
+      const chunk = Math.min(5000, left);
+      left -= chunk;
+      try {
+        kino.sleep(chunk).then(() => { if (left > 0) step(); else res(); }).catch(() => res());
+      } catch (e) { res(); }
+    };
+    step();
+  });
+}
 
 const VIDHIDE_FAM = /morencius|vidhide|filelion|lionsflix|dhcplay|dhtpre|kravaxxa|smoothpre|dintezuvio|minochinos|callistanise/i;
 const WISH_FAM = /streamwish|strwish|embedwish|wishembed|awish|dwish|mwish|wishfast|sfastwish|flaswish|obeywish|cdnwish|asnwish|flastwish|jodwish|swhoi|swdyu|wishonly|playerwish|hlswish|iplayerhls|hlsflast|ghbrisk|cybervynx|streamhg|hlsflex|hglink|hgplaycdn|vibuxer|audinifer|yuguaab/i;
@@ -469,8 +481,7 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.7.3: tope RESOLVE_DEADLINE_MS: si hay fallback y pasa el tope, se entrega el
-// fallback (stream fresco) en vez de esperar un ideal que naceria con token caduco.
+// v1.7.4: grace y deadline con sleepMs (kino.sleep capado a 5s) => ahora SI corren.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
@@ -479,9 +490,9 @@ function firstValidPreferring(tasks, cap) {
     if (!pending) { done(null); return; }
     const startGrace = () => {
       if (grace) return; grace = true;
-      try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
+      sleepMs(GRACE_MS).then(() => { if (!settled) finish(); });
     };
-    try { kino.sleep(RESOLVE_DEADLINE_MS).then(() => { deadline = true; if (!settled && fallback) finish(); }).catch(() => {}); } catch (e) {}
+    sleepMs(RESOLVE_DEADLINE_MS).then(() => { deadline = true; if (!settled && fallback) finish(); });
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {

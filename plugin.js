@@ -1,19 +1,20 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.7 — RESTAURA LA PACIENCIA QUE PRODUCIA 1080:
-//   * viaResolver con REINTENTO en timeout (el 2o intento es el que suele traer el
-//     stream 1080 multiplexado con audio; quitarlo en 1.6.3 causo el "rapido pero 720").
-//   * firstValidPreferring SIN grace: espera a que terminen TODAS las vias; un
-//     1080-muxed se entrega al instante apenas llega; al final, si no hubo 1080-muxed,
-//     se usa el mejor disponible (720-muxed fijo > master+audio).
-//   * Variantes <720 descartadas; master+audio solo como ultimo recurso (sin ABR preferido).
-// Mantiene: rank, not_allowed, carrera direct||resolver, sonda 404 solo en direct,
-//   AES, home 30 secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.6.8 —
+//   * RESTAURA sonda de salud (segmentos 404) en la via resolver, aplicada solo al
+//     candidato que se va a devolver => Swapped deja de morir en mirrors rotos sin
+//     perder velocidad.
+//   * RESPETA el servidor elegido en alternatives (o.p): resolve filtra a ese server
+//     y prefiere su variante 1080 muxed; si solo tiene master+audio, lo usa (audio).
+// Mantiene: no conformarse con master temprano (espera muxed 1080+audio), grace 7s para
+//   mejorar 720-muxed, descarte <720, 3 llamadas resolver, rank, not_allowed, carrera
+//   direct||resolver, AES, home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
+const GRACE_MS = 7000;
 const FETCH_MS = 4000;
 const PROBE_MS = 3000;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -367,38 +368,38 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// REINTENTO restaurado: el 2o intento tras timeout es el que suele traer el 1080 muxed
+// v1.6.8: sonda de salud aplicada al candidato que se devuelve (descarta mirrors 404)
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let bestMux = null, bestMaster = null;
-      const n = Math.min(res.streams.length, 2);
-      for (let i = 0; i < n; i++) {
-        const base = resolverStream(res.streams[i], referer, label);
-        if (!base) continue;
-        const ref2 = base.headers.Referer || referer;
-        const pinned = await pinQuality(base.url, ref2);
-        if (!pinned) continue;
-        const main = streamFromPinned(pinned, ref2, label, base);
-        if (pinned.muxed) {
-          if (pinned.height === cap) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
-          if (!bestMux) bestMux = main;
-        } else if (!bestMaster) bestMaster = main;
-      }
-      if (bestMux) { log("resolver OK(muxed)", bestMux.url.slice(0, 60)); return attachSubs(bestMux, res); }
-      if (bestMaster) { log("resolver OK(master+audio)", bestMaster.url.slice(0, 60)); return attachSubs(bestMaster, res); }
-      log("resolver lowq only");
-      return null;
-    } catch (e) {
-      const code = e && e.code ? e.code : "";
-      log("resolver call err", code || (e && e.message));
-      if (code !== "timeout") return null;
+  try {
+    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
+    const cands = [];
+    const n = Math.min(res.streams.length, 2);
+    for (let i = 0; i < n; i++) {
+      const base = resolverStream(res.streams[i], referer, label);
+      if (!base) continue;
+      const ref2 = base.headers.Referer || referer;
+      const pinned = await pinQuality(base.url, ref2);
+      if (!pinned) continue;
+      const main = streamFromPinned(pinned, ref2, label, base);
+      cands.push({ main: main, pinned: pinned, ref2: ref2 });
     }
+    cands.sort((a, b) => scoreOf(a.main, cap) - scoreOf(b.main, cap)); // mejor primero
+    for (const c of cands) {
+      const healthy = c.pinned.muxed === false ? true : await streamHealthy(c.main.url, c.ref2);
+      if (!healthy) { log("candidato unhealthy, pruebo siguiente"); continue; }
+      if (c.pinned.height === cap && c.pinned.muxed) { log("resolver OK(cap,muxed)", c.main.url.slice(0, 55)); return attachSubs(c.main, res); }
+      if (c.pinned.muxed) { log("resolver OK(muxed)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
+      log("resolver OK(master+audio)", c.main.url.slice(0, 60)); return attachSubs(c.main, res);
+    }
+    log("resolver todos unhealthy/lowq");
+    return null;
+  } catch (e) {
+    const code = e && e.code ? e.code : "";
+    log("resolver call err", code || (e && e.message));
+    return null;
   }
-  return null;
 }
 let _browserDead = false;
 function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
@@ -434,19 +435,22 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// SIN grace: espera a que terminen TODAS las vias. Un 1080-muxed corta la espera al
-// instante; si nunca llega, se usa el mejor disponible al final (720-muxed > master).
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null;
+    let pending = tasks.length, settled = false, fallback = null, grace = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
+    const startGrace = () => {
+      if (grace) return; grace = true;
+      try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
+    };
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {
         if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
+        if (res._muxed !== false) startGrace();
       }
       pending -= 1; if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));
@@ -598,9 +602,14 @@ export async function resolve(ref) {
   const embeds = pickEmbeds(pk.arr, lang);
 
   let dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
+  // Si el usuario eligio un servidor concreto (alternative), resolver SOLO ese
+  if (o.p) {
+    const chosen = dec.filter((x) => x.srv.servername === o.p);
+    if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); }
+  }
   log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverOk, "cap", cap, "key", pk.keyHex.slice(0, 12));
   if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
-  if (resolverOk) {
+  if (resolverOk && !o.p) {
     const rk = await rankEmbeds(dec);
     dec = rk.list;
     resolverOk = rk.allowed;
@@ -617,9 +626,10 @@ export async function resolve(ref) {
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {
+    const srvName = stream._server;
     delete stream._server; delete stream._height; delete stream._muxed;
     stream.expiresInSeconds = 7200;
-    if (!o.p) stream.alternatives = altsFor(stream, o, embeds, lang);
+    if (!o.p) stream.alternatives = altsFor(srvName, o, embeds, lang);
     return stream;
   }
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverOk ? MSG_NEEDS_BROWSER : MSG_NO_RESOLVER });

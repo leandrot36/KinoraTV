@@ -1,12 +1,9 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.8 —
-//   * RESTAURA sonda de salud (segmentos 404) en la via resolver, aplicada solo al
-//     candidato que se va a devolver => Swapped deja de morir en mirrors rotos sin
-//     perder velocidad.
-//   * RESPETA el servidor elegido en alternatives (o.p): resolve filtra a ese server
-//     y prefiere su variante 1080 muxed; si solo tiene master+audio, lo usa (audio).
-// Mantiene: no conformarse con master temprano (espera muxed 1080+audio), grace 7s para
-//   mejorar 720-muxed, descarte <720, 3 llamadas resolver, rank, not_allowed, carrera
+// KinoraTv v1.6.9 — FIX orden de candidatos en viaResolver (en 1.6.8 quedo ascendente
+//   y devolvia 720 antes que 1080). Ahora prioridad EXPLICITA por etapas:
+//     1) 1080-muxed (con sonda de salud)  2) mejor muxed restante  3) master+audio.
+// Mantiene: sonda 404 (Swapped), alternatives respetan servidor (o.p), no conformarse
+//   con master temprano (grace 7s por muxed), descarte <720, rank, not_allowed, carrera
 //   direct||resolver, AES, home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
@@ -368,14 +365,15 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// v1.6.8: sonda de salud aplicada al candidato que se devuelve (descarta mirrors 404)
+// v1.6.9: prioridad EXPLICITA por etapas (1080-muxed > muxed restante > master+audio),
+// con sonda de salud en las etapas muxed para descartar mirrors con segmentos 404.
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
   try {
     const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
     if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
     const cands = [];
-    const n = Math.min(res.streams.length, 2);
+    const n = Math.min(res.streams.length, 3);
     for (let i = 0; i < n; i++) {
       const base = resolverStream(res.streams[i], referer, label);
       if (!base) continue;
@@ -385,15 +383,25 @@ async function viaResolver(embedUrl, referer, label) {
       const main = streamFromPinned(pinned, ref2, label, base);
       cands.push({ main: main, pinned: pinned, ref2: ref2 });
     }
-    cands.sort((a, b) => scoreOf(a.main, cap) - scoreOf(b.main, cap)); // mejor primero
+    // Etapa 1: 1080 multiplexado
     for (const c of cands) {
-      const healthy = c.pinned.muxed === false ? true : await streamHealthy(c.main.url, c.ref2);
-      if (!healthy) { log("candidato unhealthy, pruebo siguiente"); continue; }
-      if (c.pinned.height === cap && c.pinned.muxed) { log("resolver OK(cap,muxed)", c.main.url.slice(0, 55)); return attachSubs(c.main, res); }
-      if (c.pinned.muxed) { log("resolver OK(muxed)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
-      log("resolver OK(master+audio)", c.main.url.slice(0, 60)); return attachSubs(c.main, res);
+      if (c.pinned.height === cap && c.pinned.muxed) {
+        if (await streamHealthy(c.main.url, c.ref2)) { log("resolver OK(cap,muxed)", c.main.url.slice(0, 55)); return attachSubs(c.main, res); }
+        log("cap-muxed unhealthy, sigo");
+      }
     }
-    log("resolver todos unhealthy/lowq");
+    // Etapa 2: mejor multiplexado restante (por altura desc)
+    const muxRest = cands.filter((c) => c.pinned.muxed && c.pinned.height > 0 && c.pinned.height < cap)
+                         .sort((a, b) => b.pinned.height - a.pinned.height);
+    for (const c of muxRest) {
+      if (await streamHealthy(c.main.url, c.ref2)) { log("resolver OK(muxed)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
+      log("muxed unhealthy, sigo");
+    }
+    // Etapa 3: master con audio separado (audio garantizado)
+    for (const c of cands) {
+      if (!c.pinned.muxed) { log("resolver OK(master+audio)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
+    }
+    log("resolver sin candidatos validos");
     return null;
   } catch (e) {
     const code = e && e.code ? e.code : "";
@@ -602,7 +610,6 @@ export async function resolve(ref) {
   const embeds = pickEmbeds(pk.arr, lang);
 
   let dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
-  // Si el usuario eligio un servidor concreto (alternative), resolver SOLO ese
   if (o.p) {
     const chosen = dec.filter((x) => x.srv.servername === o.p);
     if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); }

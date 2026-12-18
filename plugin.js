@@ -1,16 +1,17 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.2 — MAS FUENTES => MULTIAUDIO COMO ULTIMO-ULTIMO RECURSO:
-//   * pickEmbeds ampliado: primarios (vidhide,voe,streamwish) + extractores en linea
-//     del resolver (mixdrop,streamtape,okru,vidmoly,uqload,supervideo,vidoza,
-//     mp4upload,streamlare,streamvid,streamhide,wolfstream,lulustream,fastream,
-//     goodstream,nupload,vimeos,zures) + gate al final + desconocidos; tope 8.
-//   * Ola paralela = primeros 4 embeds (orden del rank); el resto queda en
-//     alternatives (hasta 8) y se resuelve en solitario al elegirlo (o.p).
-//   * Prioridad intacta: 1080-muxed sano > muxed sano > 1080-muxed sin confirmar >
-//     muxed sin confirmar > master multi-idioma (audio, adaptativo) ULTIMO.
+// KinoraTv v1.7.3 —
+//   * TOPE DE ESPERA 15s en firstValidPreferring: si el 1080-muxed ideal no llega en
+//     15s se entrega el mejor fallback ya disponible (master con audio o muxed 720),
+//     porque los CDN rotativos (vibuxer/premilkyway/...) caducan tokens y un "ideal"
+//     que llega tarde nace muerto => "cargando video" infinito. Dentro de 15s el
+//     ideal sigue ganando (fresco).
+//   * Etiquetas SEGURAS: ningun menu/alternative muestra "undefined" (SERVER_LABEL ->
+//     nombre crudo -> "Servidor"; LANG_LABEL -> "Latino").
+//   * Fuentes: primarios + nombres que el resolver documenta como inline + gate al
+//     final + desconocidos (tope 8); alternatives hasta 8 y respetan o.p.
 // Mantiene: variante fija <=cap y >=720 (nunca 480), sonda 404 confirmada en muxed,
-//   carrera direct||resolver, retry timeout/network, rank, not_allowed, AES propio,
-//   home 30 secciones, icono, scopedSearch por ambito, sin byteSource ni toggles.
+//   master multi-idioma como ultimo recurso CON audio, carrera direct||resolver,
+//   rank, not_allowed, retry timeout/network, AES propio, home 30 secciones, icono.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -18,6 +19,7 @@ const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const GRACE_MS = 7000;
+const RESOLVE_DEADLINE_MS = 15000;
 const FETCH_MS = 4000;
 const PROBE_MS = 3000;
 const MAX_EMBEDS = 8;
@@ -29,6 +31,9 @@ const EXTRA_ORDER = ["mixdrop", "streamtape", "okru", "vidmoly", "uqload", "supe
 const HOME_TTL = 5 * 60 * 1000;
 const MSG_NO_RESOLVER = "Falta el motor de reproducción de servidores. Instálalo desde Ajustes → Plugins (repo del resolvedor universal de hosters) y reintenta.";
 const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu aparato no lo soporta. Prueba en el celular, otro servidor u otro título.";
+
+function serverLabel(name) { return SERVER_LABEL[name] || (name ? String(name) : "Servidor"); }
+function langLabelOf(lang) { return LANG_LABEL[lang] || "Latino"; }
 
 const VIDHIDE_FAM = /morencius|vidhide|filelion|lionsflix|dhcplay|dhtpre|kravaxxa|smoothpre|dintezuvio|minochinos|callistanise/i;
 const WISH_FAM = /streamwish|strwish|embedwish|wishembed|awish|dwish|mwish|wishfast|sfastwish|flaswish|obeywish|cdnwish|asnwish|flastwish|jodwish|swhoi|swdyu|wishonly|playerwish|hlswish|iplayerhls|hlsflast|ghbrisk|cybervynx|streamhg|hlsflex|hglink|hgplaycdn|vibuxer|audinifer|yuguaab/i;
@@ -197,7 +202,6 @@ function extractPedia(html) {
   const salt = sa ? sa[1] : "6d07665b9850a0db";
   return { arr, keyHex: deriveKeyHex(challenge, salt) };
 }
-// v1.7.2: primarios + en-linea extra + gate + desconocidos, tope MAX_EMBEDS
 function pickEmbeds(arr, lang) {
   const file = arr.find((f) => f.video_language === lang) || arr[0];
   if (!file || !file.sortedEmbeds) return [];
@@ -308,6 +312,7 @@ function streamFromPinned(pinned, referer, label, baseStream) {
   if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA };
   if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48);
   else if (pinned.muxed === false) s.label = (label + " · master audio").slice(0, 48);
+  if (!s.label || s.label.indexOf("undefined") >= 0) s.label = (label || "Servidor").slice(0, 48);
   s._height = pinned.height;
   s._muxed = pinned.muxed;
   return s;
@@ -375,7 +380,7 @@ function resolverStream(s, defaultReferer, baseLabel) {
   const mime = s.mime || (s.kind === "hls" ? HLS_MIME : mimeGuess(s.url));
   if (mime) stream.mime = mime;
   let label = baseLabel;
-  if (s.server) label += " · " + (SERVER_LABEL[String(s.server).toLowerCase()] || s.server);
+  if (s.server) label += " · " + serverLabel(String(s.server).toLowerCase());
   stream.label = label.slice(0, 48);
   return stream;
 }
@@ -464,21 +469,25 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
+// v1.7.3: tope RESOLVE_DEADLINE_MS: si hay fallback y pasa el tope, se entrega el
+// fallback (stream fresco) en vez de esperar un ideal que naceria con token caduco.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null, grace = false;
+    let pending = tasks.length, settled = false, fallback = null, grace = false, deadline = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
     const startGrace = () => {
       if (grace) return; grace = true;
       try { kino.sleep(GRACE_MS).then(() => { if (!settled) finish(); }).catch(() => {}); } catch (e) {}
     };
+    try { kino.sleep(RESOLVE_DEADLINE_MS).then(() => { deadline = true; if (!settled && fallback) finish(); }).catch(() => {}); } catch (e) {}
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {
-        if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
+        if (scoreOf(res, cap) === IDEAL && !deadline) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
+        if (deadline) { finish(); return; }
         if (res._muxed !== false) startGrace();
       }
       pending -= 1; if (pending === 0) finish();
@@ -612,7 +621,7 @@ export async function resolve(ref) {
   if (!o.t) throw kino.error("not_found", "ref sin título");
   const isSeries = o.k === "series";
   const lang = o.lang || "LAT";
-  const langLabel = LANG_LABEL[lang] || "Latino";
+  const langLabel = langLabelOf(lang);
   const cap = qualityCap();
 
   const boot = await Promise.all([
@@ -630,7 +639,7 @@ export async function resolve(ref) {
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
 
-  let dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
+  let dec = embeds.filter((s) => s && s.servername).map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: serverLabel(srv.servername) + " · " + langLabel })).filter((x) => x.url);
   if (o.p) {
     const chosen = dec.filter((x) => x.srv.servername === o.p);
     if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); }
@@ -643,7 +652,6 @@ export async function resolve(ref) {
     resolverOk = rk.allowed;
   }
 
-  // Ola paralela: primeros FIRST_WAVE embeds (rank); el resto queda en alternatives
   const wave = o.p ? dec : dec.slice(0, FIRST_WAVE);
   let stream = await firstValidPreferring(wave.map((x) => (async () => {
     const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
@@ -665,5 +673,6 @@ export async function resolve(ref) {
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverOk ? MSG_NEEDS_BROWSER : MSG_NO_RESOLVER });
 }
 function altsFor(done, o, embeds, lang) {
-  return embeds.filter((s) => s.servername !== done).map((s) => ({ label: (SERVER_LABEL[s.servername]||s.servername) + " · " + (LANG_LABEL[lang]||lang), ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));
+  const langLabel = langLabelOf(lang);
+  return embeds.filter((s) => s && s.servername && s.servername !== done).map((s) => ({ label: serverLabel(s.servername) + " · " + langLabel, ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));
 }

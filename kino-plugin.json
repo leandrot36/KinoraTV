@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.6.12",
+  "version": "1.6.13",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
@@ -31,11 +31,12 @@
   "color": "#FF6B35",
   "theme": { "accent": "#FF6B35", "onAccent": "#1A0E06", "background": "#0D0B09", "surface": "#1B1512" },
   "settings": [
-    { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima pedida a los servidores." },
+    { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima y audio en títulos multi‑idioma." },
     { "key": "quality", "label": "Calidad máxima", "type": "select", "default": "1080", "options": [
       { "value": "1080", "label": "1080p Full HD (recomendada)" },
       { "value": "720", "label": "720p HD" }
     ]},
+    { "key": "audioMaster", "label": "Audio en títulos multi‑idioma", "type": "toggle", "default": false, "hint": "Usa master completo: asegura audio pero calidad adaptativa. Apagado = 1080 fijo." },
     { "key": "tmdbKey", "label": "Llave de TMDB (solo Kino antiguo)", "type": "text", "hint": "Opcional. Los nuevos ya la tienen." }
   ]
 }

@@ -1,12 +1,12 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.5.5 —
-//   * streamHealthy(): sonda 1 byte del 1er segmento antes de elegir un stream;
-//     descarta mirrors que sirven master pero segmentos 404 (caso vibuxer).
-//   * Catalogo: + "Todas las peliculas" y "Todas las series"; reintento en-US si una
-//     fila da 0 en es-MX (evita secciones desaparecidas).
-//   * scopedSearch por ambito: all-movie->solo pelis, all-tv->solo series, otro->global.
-// Mantiene: carrera direct||resolver, timeout 5s, rank, not_allowed, prioridad 1080p
-//   (grace 6s) + piso 720p, AES, icono, browser ultimo recurso.
+// KinoraTv v1.5.6 —
+//   * AUDIO: pinQuality detecta masters con audio SEPARADO (#EXT-X-MEDIA TYPE=AUDIO)
+//     y en ese caso entrega el MASTER completo (video+audio); solo fija la variante
+//     cuando el audio va multiplexado. Elimina "video sin audio".
+//   * CATALOGO: browse pagina mientras haya items (next = length? page+1), y
+//     "Todas las peliculas/series" usan sort_by=popularity.desc para paginacion estable.
+// Mantiene: carrera direct||resolver, sonda de segmentos 404, timeout 5s, rank,
+//   not_allowed, prioridad 1080p (grace 6s) + piso 720p, AES, icono, scopedSearch ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -229,11 +229,10 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// ---- sonda de salud: 1 byte del 1er segmento; descarta mirrors con segmentos 404 ----
 async function streamHealthy(variantUrl, referer) {
   const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
-  if (!body) return true;                       // no pude leer: no descarto
-  if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;  // es master, ok
+  if (!body) return true;
+  if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
   const lines = body.split(/\r?\n/); let seg = null;
   for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
   if (!seg) return true;
@@ -243,14 +242,20 @@ async function streamHealthy(variantUrl, referer) {
     const st = r && r.status;
     if (st === 404 || st === 410) { log("segment 404", abs.slice(0, 45)); return false; }
     return true;
-  } catch (e) { return true; }                  // error de red no descarta
+  } catch (e) { return true; }
 }
 
+// ---- pinQuality: si el master tiene AUDIO SEPARADO, entrega el master (con audio);
+//      solo fija la variante cuando el audio va multiplexado (seguro) ----
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
   if (!body) return { url: url, height: 0 };
   if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0 };
+  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
+    log("master con audio separado: se entrega master (preserva audio)");
+    return { url: url, height: 0 };
+  }
   const lines = body.split(/\r?\n/); let best = null;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
@@ -475,8 +480,8 @@ export async function scopedSearch(ref, query) {
 }
 
 const HOME_ROWS = [
-  { id: "all-movie", title: "Todas las películas", genre: "peliculas", path: "/discover/movie", kind: "movie" },
-  { id: "all-tv", title: "Todas las series", genre: "series", path: "/discover/tv", kind: "series" },
+  { id: "all-movie", title: "Todas las películas", genre: "peliculas", path: "/discover/movie", params: { sort_by: "popularity.desc" }, kind: "movie" },
+  { id: "all-tv", title: "Todas las series", genre: "series", path: "/discover/tv", params: { sort_by: "popularity.desc" }, kind: "series" },
   { id: "trend-movie", title: "Películas tendencia", genre: "peliculas", path: "/trending/movie/week", kind: "movie" },
   { id: "now-movie", title: "Estrenos de cine", genre: "peliculas", path: "/movie/now_playing", kind: "movie" },
   { id: "pop-movie", title: "Películas populares", genre: "peliculas", path: "/movie/popular", kind: "movie" },
@@ -515,7 +520,7 @@ const HOME_ROWS = [
 async function loadRowItems(row, page) {
   let d = await tmdb(row.path, Object.assign({ page: page }, row.params || {}));
   let items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
-  if (!items.length) {   // reintento en en-US si es-MX no tiene resultados
+  if (!items.length) {
     try {
       d = await tmdb(row.path, Object.assign({ page: page, language: "en-US" }, row.params || {}));
       items = (d.results || []).slice(0, 20).map((r) => toItem(r, row.kind));
@@ -546,7 +551,7 @@ export async function browse(ref, cursor) {
   if (!row) throw kino.error("not_found", "fila desconocida");
   const page = Math.max(1, Number(cursor || "1") || 1);
   const items = await loadRowItems(row, page);
-  return { items: items, next: items.length === 20 ? String(page + 1) : undefined };
+  return { items: items, next: items.length ? String(page + 1) : undefined };
 }
 export async function episodes(ref) {
   const o = unpack(ref); const t = Number(o.t); await null; if (!t) throw kino.error("not_found", "serie sin id");

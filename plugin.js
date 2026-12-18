@@ -1,10 +1,13 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.9 — FIX orden de candidatos en viaResolver (en 1.6.8 quedo ascendente
-//   y devolvia 720 antes que 1080). Ahora prioridad EXPLICITA por etapas:
-//     1) 1080-muxed (con sonda de salud)  2) mejor muxed restante  3) master+audio.
-// Mantiene: sonda 404 (Swapped), alternatives respetan servidor (o.p), no conformarse
-//   con master temprano (grace 7s por muxed), descarte <720, rank, not_allowed, carrera
-//   direct||resolver, AES, home 30 secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.6.11 —
+//   * Sonda de salud CONFIRMADA: 404 con Range se re-verifica sin Range (evita falsos
+//     negativos que dejaban a Simpson/Odisea sin stream o en 720).
+//   * viaResolver NUNCA devuelve null si hay algun candidato: orden de retorno
+//     1080-muxed sano > muxed sano > master+audio > 1080-muxed unhealthy > muxed unhealthy.
+//   * Reintento del resolver tambien en error "network" (transitorio).
+// Mantiene: alternatives respetan servidor (o.p), no conformarse con master temprano
+//   (grace 7s), descarte <720, rank, not_allowed, carrera direct||resolver, AES,
+//   home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -227,6 +230,7 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
+// Sonda CONFIRMADA: 404 con Range => re-verificar sin Range antes de descartar
 async function streamHealthy(variantUrl, referer) {
   const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
   if (!body) return true;
@@ -236,9 +240,13 @@ async function streamHealthy(variantUrl, referer) {
   if (!seg) return true;
   const abs = resolveUrl(variantUrl, seg);
   try {
-    const r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
-    const st = r && r.status;
-    if (st === 404 || st === 410) { log("segment 404", abs.slice(0, 45)); return false; }
+    let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+    let st = r && r.status;
+    if (st === 404 || st === 410) {
+      r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
+      st = r && r.status;
+    }
+    if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); return false; }
     return true;
   } catch (e) { return true; }
 }
@@ -365,49 +373,52 @@ function attachSubs(stream, res) {
   }
   return stream;
 }
-// v1.6.9: prioridad EXPLICITA por etapas (1080-muxed > muxed restante > master+audio),
-// con sonda de salud en las etapas muxed para descartar mirrors con segmentos 404.
+// v1.6.11: nunca null si hay candidato; orden: 1080-muxed sano > muxed sano >
+//   master+audio > 1080-muxed unhealthy > muxed unhealthy. Retry en timeout y network.
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  try {
-    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-    const cands = [];
-    const n = Math.min(res.streams.length, 3);
-    for (let i = 0; i < n; i++) {
-      const base = resolverStream(res.streams[i], referer, label);
-      if (!base) continue;
-      const ref2 = base.headers.Referer || referer;
-      const pinned = await pinQuality(base.url, ref2);
-      if (!pinned) continue;
-      const main = streamFromPinned(pinned, ref2, label, base);
-      cands.push({ main: main, pinned: pinned, ref2: ref2 });
-    }
-    // Etapa 1: 1080 multiplexado
-    for (const c of cands) {
-      if (c.pinned.height === cap && c.pinned.muxed) {
-        if (await streamHealthy(c.main.url, c.ref2)) { log("resolver OK(cap,muxed)", c.main.url.slice(0, 55)); return attachSubs(c.main, res); }
-        log("cap-muxed unhealthy, sigo");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
+      let capMuxHealthy = null, capMuxAny = null, muxHealthy = null, muxAny = null, masterAny = null;
+      const n = Math.min(res.streams.length, 3);
+      for (let i = 0; i < n; i++) {
+        const base = resolverStream(res.streams[i], referer, label);
+        if (!base) continue;
+        const ref2 = base.headers.Referer || referer;
+        const pinned = await pinQuality(base.url, ref2);
+        if (!pinned) continue;
+        const main = streamFromPinned(pinned, ref2, label, base);
+        const entry = { main: main, res: res };
+        if (pinned.height === cap && pinned.muxed) {
+          if (!capMuxAny) capMuxAny = entry;
+          if (!capMuxHealthy && await streamHealthy(main.url, ref2)) capMuxHealthy = entry;
+        } else if (pinned.muxed && pinned.height >= MIN_HEIGHT) {
+          if (!muxAny) muxAny = entry;
+          if (!muxHealthy && await streamHealthy(main.url, ref2)) muxHealthy = entry;
+        } else if (!pinned.muxed && !masterAny) {
+          masterAny = entry;
+        }
       }
+      const pick = capMuxHealthy || muxHealthy || masterAny || capMuxAny || muxAny;
+      if (pick) {
+        const tag = pick === capMuxHealthy ? "cap,muxed"
+          : pick === muxHealthy ? "muxed"
+          : pick === masterAny ? "master+audio"
+          : pick === capMuxAny ? "cap,muxed(unhealthy)" : "muxed(unhealthy)";
+        log("resolver OK(" + tag + ")", pick.main.url.slice(0, 55));
+        return attachSubs(pick.main, pick.res);
+      }
+      log("resolver sin candidatos");
+      return null;
+    } catch (e) {
+      const code = e && e.code ? e.code : "";
+      log("resolver call err", code || (e && e.message));
+      if (code !== "timeout" && code !== "network") return null;
     }
-    // Etapa 2: mejor multiplexado restante (por altura desc)
-    const muxRest = cands.filter((c) => c.pinned.muxed && c.pinned.height > 0 && c.pinned.height < cap)
-                         .sort((a, b) => b.pinned.height - a.pinned.height);
-    for (const c of muxRest) {
-      if (await streamHealthy(c.main.url, c.ref2)) { log("resolver OK(muxed)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
-      log("muxed unhealthy, sigo");
-    }
-    // Etapa 3: master con audio separado (audio garantizado)
-    for (const c of cands) {
-      if (!c.pinned.muxed) { log("resolver OK(master+audio)", c.main.url.slice(0, 60)); return attachSubs(c.main, res); }
-    }
-    log("resolver sin candidatos validos");
-    return null;
-  } catch (e) {
-    const code = e && e.code ? e.code : "";
-    log("resolver call err", code || (e && e.message));
-    return null;
   }
+  return null;
 }
 let _browserDead = false;
 function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }

@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
@@ -19,7 +19,7 @@
   ],
   "streamHosts": "any",
   "fetchHosts": "any",
-  "capabilities": ["search", "home", "browse", "episodes", "resolve", "byteSource"],
+  "capabilities": ["search", "home", "browse", "episodes", "resolve"],
   "recommends": ["xuper-plugin/kino-plugin-kino-resolver"],
   "consumes": {
     "resolver": {
@@ -31,12 +31,11 @@
   "color": "#FF6B35",
   "theme": { "accent": "#FF6B35", "onAccent": "#1A0E06", "background": "#0D0B09", "surface": "#1B1512" },
   "settings": [
-    { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima y modo de master para audio multi‑idioma." },
+    { "key": "reproduccion", "label": "Reproducción", "type": "section", "hint": "Calidad máxima pedida a los servidores." },
     { "key": "quality", "label": "Calidad máxima", "type": "select", "default": "1080", "options": [
       { "value": "1080", "label": "1080p Full HD (recomendada)" },
       { "value": "720", "label": "720p HD" }
     ]},
-    { "key": "master1080", "label": "1080p fijo con audio (master propio)", "type": "toggle", "default": false, "hint": "Sirve un master propio (1 calidad + audios). Si algo no reproduce, apágalo." },
     { "key": "tmdbKey", "label": "Llave de TMDB (solo Kino antiguo)", "type": "text", "hint": "Opcional. Los nuevos ya la tienen." }
   ]
 }

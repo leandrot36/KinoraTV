@@ -1,13 +1,12 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.5.8 — 1080p FIJO + AUDIO garantizado:
-//   * Master con audio separado -> entrega la VARIANTE de video cap (1080, sin ABR)
-//     y las rendiciones de audio como stream.audioTracks (video fijo + audio).
-//   * Nunca entrega variantes <720p (480 descartado => pinQuality retorna null y se
-//     prueba otro stream/servidor).
-//   * Fallback: master crudo solo si no se pueden parsear audios/variantes.
-// Mantiene: budget 22s retry resolver, timeouts 4s/3s, grace 4s, preferir muxed,
-//   carrera direct||resolver, sonda segmentos 404, rank, not_allowed, AES, home 30
-//   secciones paginadas, icono, scopedSearch por ambito.
+// KinoraTv v1.6.0 — MASTER SINTETIZADO via byteSource (opt-in con setting master1080):
+//   para masters con audio separado, sirve un master propio con UNA variante (cap,
+//   sin ABR => nunca 480) + las pistas de audio => 1080 fijo CON audio.
+//   Si master1080 esta OFF (default) o la sintesis falla, cae a master crudo (audio
+//   garantizado, comportamiento 1.5.9). Los multiplexados siguen con variante fija.
+// Contrato byteSource: resolve -> { source:"plugin", handle, size, mime }; export read.
+// Mantiene: budget 22s, grace 4s, timeouts, rank, not_allowed, carrera direct||resolver,
+//   sonda 404, AES, home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -75,6 +74,29 @@ function b64decode(s) {
   return out;
 }
 function qualityCap() { let cap = Number(kino.config.get("quality") || "1080") || 0; if (cap < 720 || cap > 1080) cap = 1080; return cap; }
+function master1080On() { try { return kino.config.get("master1080") === true || kino.config.get("master1080") === "true"; } catch (e) { return false; } }
+
+// ---- byteSource store ----
+const BYTE_STORE = {};
+let byteSeq = 0;
+function storeBytes(str) {
+  byteSeq += 1;
+  const h = "kinoratv-m" + byteSeq;
+  BYTE_STORE[h] = strToBytes(str);
+  const keys = Object.keys(BYTE_STORE);
+  if (keys.length > 6) delete BYTE_STORE[keys[0]];
+  return h;
+}
+export async function read(req) {
+  await null;
+  const h = req && req.handle;
+  const off = Math.max(0, Number(req && req.offset) || 0);
+  const len = Number(req && req.length) || 0;
+  const b = BYTE_STORE[h];
+  if (!b) throw kino.error("not_found", "handle de bytes desconocido");
+  const end = len > 0 ? Math.min(b.length, off + len) : b.length;
+  return new Uint8Array(b.slice(off, end));
+}
 
 const SHA_K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
 function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
@@ -247,51 +269,65 @@ async function streamHealthy(variantUrl, referer) {
   } catch (e) { return true; }
 }
 
-// ---- parsea master: variantes de video + rendiciones de audio ----
-function parseMaster(body, baseUrl) {
-  const audios = [];
-  const reMedia = /#EXT-X-MEDIA:([^\r\n]+)/g;
-  let m;
-  while ((m = reMedia.exec(body))) {
-    const attrs = m[1];
-    if (!/TYPE=AUDIO/.test(attrs)) continue;
-    const uri = /URI="([^"]+)"/.exec(attrs);
-    if (!uri) continue;
-    const lang = (/LANGUAGE="([^"]+)"/.exec(attrs) || [])[1];
-    const name = (/NAME="([^"]+)"/.exec(attrs) || [])[1];
-    audios.push({ url: resolveUrl(baseUrl, uri[1]), lang: lang || "es", label: name || "Audio" });
-  }
-  const vars = [];
+// ---- master sintetizado: 1 variante (cap) + audios absolutos ----
+function buildSyntheticMaster(body, baseUrl, cap) {
   const lines = body.split(/\r?\n/);
+  const media = [];
+  const blocks = [];
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
-    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]);
-    const next = lines[i + 1];
-    if (!next || next.indexOf("#") === 0) continue;
-    vars.push({ h: res ? Number(res[2]) : 0, url: resolveUrl(baseUrl, next) });
+    const L = lines[i];
+    if (L.indexOf("#EXT-X-MEDIA:") === 0 && /TYPE=AUDIO/.test(L)) media.push(L);
+    else if (L.indexOf("#EXT-X-STREAM-INF:") === 0) {
+      const u = lines[i + 1];
+      if (u && u.charAt(0) !== "#") blocks.push({ attrs: L, url: u });
+    }
   }
-  return { audios: audios, vars: vars };
+  if (!media.length || !blocks.length) return null;
+  let best = null;
+  for (const b of blocks) {
+    const r = /RESOLUTION=(\d+)x(\d+)/.exec(b.attrs);
+    const h = r ? Number(r[2]) : 0;
+    if (h > cap) continue;
+    if (!best || h > best.h) best = { h: h, attrs: b.attrs, url: b.url };
+  }
+  if (!best || best.h < MIN_HEIGHT) return null;
+  const out = ["#EXTM3U", "#EXT-X-VERSION:3"];
+  for (const m of media) out.push(m.replace(/URI="([^"]+)"/, (mm, u) => 'URI="' + resolveUrl(baseUrl, u) + '"'));
+  out.push(best.attrs);
+  out.push(resolveUrl(baseUrl, best.url));
+  return { text: out.join("\n") + "\n", height: best.h };
 }
 
-// ---- pinQuality v1.5.8: variante cap FIJA + audioTracks; nunca <720 ----
 async function pinQuality(url, referer) {
   const cap = qualityCap();
   const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
   if (!body) return { url: url, height: 0, muxed: true };
-  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true }; // variante directa
-  const parsed = parseMaster(body, url);
-  const hasAudio = parsed.audios.length > 0;
-  let best = null;
-  for (const v of parsed.vars) { if (v.h > cap) continue; if (!best || v.h > best.h) best = v; }
-  if (!best) return { url: url, height: 0, muxed: !hasAudio };
-  if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }   // 480 NO existe
-  if (hasAudio) {
-    log("pinned", best.h + "p + audioTracks", parsed.audios.length, best.url.slice(0, 40));
-    return {
-      url: best.url, height: best.h, muxed: true,
-      audioTracks: parsed.audios.map((a) => ({ url: a.url, lang: a.lang, label: a.label, headers: { "Referer": referer, "User-Agent": UA } }))
-    };
+  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
+  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
+    if (master1080On()) {
+      const syn = buildSyntheticMaster(body, url, cap);
+      if (syn) {
+        const handle = storeBytes(syn.text);
+        const size = strToBytes(syn.text).length;
+        log("synthetic master", syn.height + "p via byteSource");
+        return { bytes: { handle: handle, size: size }, height: syn.height, muxed: true };
+      }
+      log("synthetic master fallo: caigo a master crudo");
+    }
+    log("master con audio separado: se entrega master (audio garantizado)");
+    return { url: url, height: 0, muxed: false };
   }
+  const lines = body.split(/\r?\n/); let best = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
+    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
+    if (!next || next.indexOf("#") === 0) continue;
+    const h = res ? Number(res[2]) : 0;
+    if (h > cap) continue;
+    if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
+  }
+  if (!best) return { url: url, height: 0, muxed: true };
+  if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }
   log("pinned", best.h + "p", best.url.slice(0, 50));
   return { url: best.url, height: best.h, muxed: true };
 }
@@ -310,6 +346,22 @@ function mirrorUrls(url) {
   return out.slice(0, 1);
 }
 
+function streamFromPinned(pinned, referer, label, baseStream) {
+  let s;
+  if (pinned.bytes) {
+    s = { source: "plugin", handle: pinned.bytes.handle, size: pinned.bytes.size, mime: HLS_MIME, headers: { Referer: referer, "User-Agent": UA }, label: (label + " · " + pinned.height + "p").slice(0, 48) };
+  } else {
+    s = baseStream || {};
+    s.url = pinned.url;
+    s.mime = s.mime || HLS_MIME;
+    s.headers = s.headers || { Referer: referer, "User-Agent": UA };
+    if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48);
+  }
+  s._height = pinned.height;
+  s._muxed = pinned.muxed;
+  return s;
+}
+
 async function viaDirect(embedUrl, referer, label) {
   const urls = [embedUrl].concat(mirrorUrls(embedUrl));
   let firstNoHealthy = null;
@@ -325,10 +377,8 @@ async function viaDirect(embedUrl, referer, label) {
     const abs = resolveUrl(u, m3u8);
     const pinned = await pinQuality(abs, u);
     if (!pinned) continue;
-    const s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA }, label: (label + (pinned.height ? " · " + pinned.height + "p" : "")).slice(0, 48) };
-    s._height = pinned.height; s._muxed = pinned.muxed;
-    if (pinned.audioTracks) s.audioTracks = pinned.audioTracks;
-    if (await streamHealthy(pinned.url, u)) { log("direct OK", u.slice(0, 42)); return s; }
+    const s = streamFromPinned(pinned, u, label, { mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA } });
+    if (pinned.bytes || await streamHealthy(pinned.url, u)) { log("direct OK", u.slice(0, 42)); return s; }
     if (!firstNoHealthy) firstNoHealthy = s;
   }
   if (firstNoHealthy) { log("direct OK(no-healthy)"); return firstNoHealthy; }
@@ -394,23 +444,23 @@ async function viaResolver(embedUrl, referer, label, deadline) {
       let best = null, anyOk = null;
       const n = Math.min(res.streams.length, 2);
       for (let i = 0; i < n; i++) {
-        const main = resolverStream(res.streams[i], referer, label);
-        if (!main) continue;
-        const ref2 = main.headers.Referer || referer;
-        const pinned = await pinQuality(main.url, ref2);
+        const base = resolverStream(res.streams[i], referer, label);
+        if (!base) continue;
+        const ref2 = base.headers.Referer || referer;
+        const pinned = await pinQuality(base.url, ref2);
         if (!pinned) continue;
-        main.url = pinned.url;
-        if (pinned.height) main.label = (label + " · " + pinned.height + "p").slice(0, 48);
-        main._height = pinned.height; main._muxed = pinned.muxed;
-        if (pinned.audioTracks) main.audioTracks = pinned.audioTracks;
-        const healthy = await streamHealthy(main.url, ref2);
+        const main = pinned.bytes
+          ? streamFromPinned(pinned, ref2, label, null)
+          : streamFromPinned(pinned, ref2, label, base);
+        if (base.subtitles) main.subtitles = base.subtitles;
+        const healthy = pinned.bytes ? true : await streamHealthy(main.url, ref2);
         if (healthy) {
-          if (pinned.height === cap && pinned.muxed) { log("resolver OK(cap,muxed)", main.url.slice(0, 55)); return attachSubs(main, res); }
+          if (pinned.height === cap && pinned.muxed) { log("resolver OK(cap,muxed)", (main.url || "byteSource").slice(0, 55)); return attachSubs(main, res); }
           if (!best) best = main;
         } else if (!anyOk) anyOk = main;
       }
-      if (best) { log("resolver OK", best.url.slice(0, 60)); return attachSubs(best, res); }
-      if (anyOk) { log("resolver OK(no-healthy)", anyOk.url.slice(0, 60)); return attachSubs(anyOk, res); }
+      if (best) { log("resolver OK", (best.url || "byteSource").slice(0, 60)); return attachSubs(best, res); }
+      if (anyOk) { log("resolver OK(no-healthy)", (anyOk.url || "byteSource").slice(0, 60)); return attachSubs(anyOk, res); }
       log("resolver lowq only");
       return null;
     } catch (e) {
@@ -623,7 +673,7 @@ export async function resolve(ref) {
   const embeds = pickEmbeds(pk.arr, lang);
 
   let dec = embeds.map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: (SERVER_LABEL[srv.servername]||srv.servername) + " · " + langLabel })).filter((x) => x.url);
-  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverOk, "cap", cap, "key", pk.keyHex.slice(0, 12));
+  log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverOk, "cap", cap, "master1080", master1080On(), "key", pk.keyHex.slice(0, 12));
   if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   if (resolverOk) {
     const rk = await rankEmbeds(dec);

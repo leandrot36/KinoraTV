@@ -1,13 +1,15 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.6.4 — REGLA DE ESPERA CORREGIDA:
-//   * 1080p fijo muxed => entrega INMEDIATA.
-//   * Cualquier candidato inferior (master+audio o 720 fijo) => espera hasta 7s por un
-//     1080 fijo antes de conformarse. Esto evita el 480 (master ABR) en Swapped y el
-//     720 prematuro en Odisea/Batman, sin retrasar cuando el 1080 llega primero.
-// Mantiene: audio separado->master completo (audio), muxed->variante fija (sin ABR),
-//   descarte <720 en variantes, 3 llamadas al resolver (sin retry duplicado), rank,
-//   not_allowed, carrera direct||resolver, sonda 404 solo en direct, AES, home 30
-//   secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.6.6 — NO CONFORMARSE CON MASTER TEMPRANO (restaura 1080+audio):
+//   * Si llega un master+audio (Voe), NO se entrega de inmediato: se espera a que
+//     terminen TODAS las vias, porque un stream multiplexado 1080+audio
+//     (StreamWish/Vibuxer/PlayerWish) suele llegar mas tarde. Ese es el que da
+//     "1080 estable con audio" como en las versiones buenas.
+//   * Grace 7s SOLO para mejorar un 720-muxed a 1080-muxed.
+//   * 1080-muxed => entrega inmediata. Master+audio => ultimo recurso (audio garantizado).
+//   * Variantes <720 descartadas (480 no existe).
+// Mantiene: 3 llamadas resolver (sin retry dup), rank, not_allowed, carrera
+//   direct||resolver, sonda 404 solo en direct, AES, home 30 secciones, icono,
+//   scopedSearch por ambito, budget de timeouts.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -252,7 +254,7 @@ async function pinQuality(url, referer) {
   if (!body) return { url: url, height: 0, muxed: true };
   if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
   if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
-    log("master con audio separado: se entrega master (audio garantizado)");
+    log("master con audio separado: candidato master (audio), se prefiere muxed si llega");
     return { url: url, height: 0, muxed: false };
   }
   const lines = body.split(/\r?\n/); let best = null;
@@ -431,7 +433,9 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.6.4: 1080-muxed => inmediato. Cualquier inferior => espera GRACE (7s) por el ideal.
+// v1.6.6: 1080-muxed => inmediato. 720-muxed => grace 7s por el 1080-muxed.
+// master+audio => NO conformarse: esperar a que terminen TODOS los jobs (un muxed
+// 1080+audio puede llegar tarde); solo si nadie da muxed, se usa el master.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
@@ -447,7 +451,7 @@ function firstValidPreferring(tasks, cap) {
       if (res) {
         if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
-        startGrace();
+        if (res._muxed !== false) startGrace();
       }
       pending -= 1; if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));

@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.8.9",
+  "version": "1.9.0",
   "apiVersion": 31,
   "browser": false,
   "entry": "plugin.js",
@@ -12,6 +12,7 @@
   "hosts": [
     "pelispedia.mov", "*.pelispedia.mov",
     "morencius.com", "*.morencius.com",
+    "pelismart.mov", "*.pelismart.mov",
     "embed69.org", "*.embed69.org",
     "vidhide.com", "*.vidhide.com",
     "voe.sx", "*.voe.sx",

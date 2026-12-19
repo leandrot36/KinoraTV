@@ -1,24 +1,25 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.7 — DOS REFUERZOS CONTRA CDN ROTATIVOS:
-//   * Sonda de salud de 2 segmentos (1o y 3o): descarta mirrors que sirven el arranque
-//     pero tienen el resto muerto (caso "cargando video" con manifiesto parseado).
-//   * Prorroga de 8s (tope 34s) si a los 26s lo unico que hay es un master multi-idioma
-//     y aun quedan jobs en vuelo que podrian traer un 1080 fijo => menos "master audio"
-//     prematuro en titulos que si tienen muxed (Odisea).
-// Mantiene: prioridad 1080-muxed > muxed > master multi-idioma (ultimo recurso, audio);
+// KinoraTv v1.7.8 — RESILIENCIA ANTE CDN/RED CAIDOS:
+//   * Si la alternativa elegida (o.p) no resuelve, se reintenta con TODOS los servidores
+//     antes de dar error (evita el "sin stream" cuando un servidor cae puntualmente).
+//   * Cache de hosts con 404 confirmado (90s): no se re-sonda ni se re-elige un CDN muerto.
+//   * Sonda de 1 segmento (menos peticiones al CDN rotativo) y deadlines 20s + prorroga 6s
+//     (streams mas frescos al abrir).
+// Mantiene: prioridad 1080-muxed > muxed > master multi-idioma (audio, ultimo recurso);
 //   alternatives siempre desde la lista completa y respetando o.p; etiqueta "master audio";
 //   descarte <720; rank; not_allowed; carrera direct||resolver; retry timeout/network;
-//   sleepMs encadenado (kino.sleep capado 5s); AES propio; home 30 secciones; icono.
+//   sleepMs encadenado; AES propio; home 30 secciones; icono; scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const RESOLVE_DEADLINE_MS = 26000;
-const DEADLINE_EXTENSION_MS = 8000;
+const RESOLVE_DEADLINE_MS = 20000;
+const DEADLINE_EXTENSION_MS = 6000;
 const FETCH_MS = 3500;
 const PROBE_MS = 2500;
+const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 4;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -44,6 +45,12 @@ function sleepMs(ms) {
     step();
   });
 }
+
+// ---- cache de hosts con 404 confirmado ----
+const BAD_HOSTS = {};
+function hostOf(url) { try { return new URL(url).hostname; } catch (e) { return ""; } }
+function isBadHost(url) { const h = hostOf(url); const t = BAD_HOSTS[h]; return !!t && (Date.now() - t) < BAD_HOST_TTL_MS; }
+function markBadHost(url) { const h = hostOf(url); if (h) BAD_HOSTS[h] = Date.now(); }
 
 const VIDHIDE_FAM = /morencius|vidhide|filelion|lionsflix|dhcplay|dhtpre|kravaxxa|smoothpre|dintezuvio|minochinos|callistanise/i;
 const WISH_FAM = /streamwish|strwish|embedwish|wishembed|awish|dwish|mwish|wishfast|sfastwish|flaswish|obeywish|cdnwish|asnwish|flastwish|jodwish|swhoi|swdyu|wishonly|playerwish|hlswish|iplayerhls|hlsflast|ghbrisk|cybervynx|streamhg|hlsflex|hglink|hgplaycdn|vibuxer|audinifer|yuguaab/i;
@@ -256,29 +263,26 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// v1.7.7: sonda de 2 segmentos (1o y 3o) para cazar CDN que sirven el arranque y no el resto
+// v1.7.8: 1 segmento + cache de hosts muertos
 async function streamHealthy(variantUrl, referer) {
+  if (isBadHost(variantUrl)) { log("host en cache mala", hostOf(variantUrl)); return false; }
   const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
   if (!body) return true;
   if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
-  const lines = body.split(/\r?\n/);
-  const segs = [];
-  for (const l of lines) { if (l && l.charAt(0) !== "#") { segs.push(l); if (segs.length >= 3) break; } }
-  if (!segs.length) return true;
-  const idxs = segs.length > 2 ? [0, 2] : [0];
-  for (const i of idxs) {
-    const abs = resolveUrl(variantUrl, segs[i]);
-    try {
-      let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
-      let st = r && r.status;
-      if (st === 404 || st === 410) {
-        r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
-        st = r && r.status;
-      }
-      if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); return false; }
-    } catch (e) { /* blip de red: no descarto */ }
-  }
-  return true;
+  const lines = body.split(/\r?\n/); let seg = null;
+  for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
+  if (!seg) return true;
+  const abs = resolveUrl(variantUrl, seg);
+  try {
+    let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+    let st = r && r.status;
+    if (st === 404 || st === 410) {
+      r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
+      st = r && r.status;
+    }
+    if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); markBadHost(abs); return false; }
+    return true;
+  } catch (e) { return true; }
 }
 
 async function pinQuality(url, referer) {
@@ -484,8 +488,6 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.7.7: a los 26s, si lo unico que hay es un master multi-idioma y aun quedan jobs
-// en vuelo, da 8s mas (tope 34s) antes de conformarse; si hay muxed o no queda nada, cierra.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
@@ -496,7 +498,7 @@ function firstValidPreferring(tasks, cap) {
       if (settled) return;
       if (fallback && fallback._muxed === false && pending > 0 && !extended) {
         extended = true;
-        log("prorroga 8s: esperando un 1080 fijo antes del master");
+        log("prorroga 6s: esperando un 1080 fijo antes del master");
         sleepMs(DEADLINE_EXTENSION_MS).then(atDeadline);
         return;
       }
@@ -636,6 +638,16 @@ export async function episodes(ref) {
   return { series: { title: show.name||o.ti, poster: show.poster_path ? "https://image.tmdb.org/t/p/w500"+show.poster_path : undefined, backdrop: show.backdrop_path ? "https://image.tmdb.org/t/p/w1280"+show.backdrop_path : undefined, overview: show.overview||undefined, year: String(show.first_air_date||"").slice(0,4)||undefined, rating: typeof show.vote_average==="number" ? Math.round(show.vote_average*10)/10 : undefined, ids: { tmdb: t } }, episodes: eps };
 }
 
+function pickStreamFrom(list, resolverOk) {
+  return firstValidPreferring(list.map((x) => (async () => {
+    const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
+    if (resolverOk) tasks.push(viaResolver(x.url, PEDIA + "/", x.label).catch(() => null));
+    const s = await firstAny(tasks);
+    if (s) s._server = x.srv.servername;
+    return s;
+  })().catch(() => null)), qualityCap());
+}
+
 export async function resolve(ref) {
   const o = unpack(ref); await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
@@ -659,28 +671,27 @@ export async function resolve(ref) {
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
   const embeds = pickEmbeds(pk.arr, lang);
 
-  let dec = embeds.filter((s) => s && s.servername).map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: serverLabel(srv.servername) + " · " + langLabel })).filter((x) => x.url);
-  if (o.p) {
-    const chosen = dec.filter((x) => x.srv.servername === o.p);
-    if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); }
-  }
+  let all = embeds.filter((s) => s && s.servername).map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: serverLabel(srv.servername) + " · " + langLabel })).filter((x) => x.url);
   log("embeds", embeds.map((e)=>e.servername).join(","), "resolverUp", resolverOk, "cap", cap, "key", pk.keyHex.slice(0, 12));
-  if (!dec.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
-  if (resolverOk && !o.p) {
-    const rk = await rankEmbeds(dec);
-    dec = rk.list;
+  if (!all.length) throw kino.error("not_found", "sin embeds descifrados", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
+  if (resolverOk) {
+    const rk = await rankEmbeds(all);
+    all = rk.list;
     resolverOk = rk.allowed;
   }
 
-  const wave = o.p ? dec : dec.slice(0, FIRST_WAVE);
-  let stream = await firstValidPreferring(wave.map((x) => (async () => {
-    const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
-    if (resolverOk) tasks.push(viaResolver(x.url, PEDIA + "/", x.label).catch(() => null));
-    const s = await firstAny(tasks);
-    if (s) s._server = x.srv.servername;
-    return s;
-  })().catch(() => null)), cap);
+  let dec = all;
+  if (o.p) {
+    const chosen = all.filter((x) => x.srv.servername === o.p);
+    if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); }
+  }
 
+  let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk);
+  // v1.7.8: si la alternativa elegida no dio nada, reintento con TODOS los servidores
+  if (!stream && o.p && all.length > dec.length) {
+    log("alternative sin stream; reintento con todos los servidores");
+    stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk);
+  }
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {

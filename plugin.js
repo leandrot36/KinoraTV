@@ -1,17 +1,17 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.8.7 — vuelve al enfoque RAPIDO y 1080 FIJO de la 1.8.2:
-//   * Audio separado: fija la variante 1080 y pega el audio con audioTracks (Kino lo une) => 1080 sin ABR que baje a 720.
-//     El master con audio queda SOLO como ultimo recurso si no hay variante >=720.
-//   * CACHE_TTL 60s: la caché ya no entrega enlaces caducados (la tormenta de 404 de Simpsons/Swapped).
-//   * Sonda conservadora (como 1.7.9): master=>true, duda=>true, solo 404 confirmado=>false. Nunca descarta el unico candidato.
-//   * Velocidad: prepare/preload, cache, resolver sin tope de 7s, 3 espejos en paralelo, timeouts, maxBytes,
-//     TV sin navegador oculto, segunda ola de servidores, Pedia con timeout+reintento.
+// KinoraTv v1.8.8 — recupera lo que hacia rapida la 1.8.2:
+//   * Si el resolver informa quality ("1080p") y no se puede leer el master, se USA esa calidad (no se descarta).
+//   * Caché separada: PelisPedia 10 min (no re-descifrar cada intento) / stream 60 s (no enlaces caducados).
+//   * MASTER_MS 4s: mas tolerante al leer el master en un stick lento.
+//   * pinQuality: audio separado => variante 1080 + audioTracks (1080 fijo). Master solo ultimo recurso.
+//   * Sonda conservadora; TV sin navegador; resolver sin tope; 3 espejos; prepare; segunda ola.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const FETCH_MS = 2500;
+const MASTER_MS = 4000;
 const PROBE_MS = 1500;
 const DEFAULT_FETCH_MS = 4000;
 const PEDIA_MS = 5000;
@@ -22,10 +22,10 @@ const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 3;
 const CACHE_TTL = 60 * 1000;
+const PEDIA_TTL = 10 * 60 * 1000;
 const IMDB_TTL = 7 * 24 * 3600 * 1000;
 const HOME_TTL = 30 * 60 * 1000;
 const HOME_CONC = 4;
-const GRACE_CAP_MASTER = 4000;
 const DEADLINE_720 = 20000;
 const DEADLINE_NONE = 15000;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
@@ -106,8 +106,8 @@ async function streamHealthy(variantUrl, referer) {
 async function pinQuality(url, referer) {
   try {
     const cap = qualityCap();
-    const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS, MAX_BYTES_PLAYLIST);
-    if (!body) return { url: url, height: 0, muxed: true };
+    const body = await getText(url, { "User-Agent": UA, "Referer": referer }, MASTER_MS, MAX_BYTES_PLAYLIST);
+    if (!body) return null;
     if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
     const lines = body.split(/\r?\n/); let best = null;
     for (let i = 0; i < lines.length; i++) {
@@ -173,19 +173,24 @@ async function viaResolver(embedUrl, referer, label) {
     const entries = await mapLimit(res.streams.slice(0, 3), 2, async (s) => {
       const base = resolverStream(s, referer, label); if (!base) return null;
       const ref2 = base.headers.Referer || referer;
-      const pinned = await pinQuality(base.url, ref2); if (!pinned) return null;
+      const q = parseInt(String(s.quality || ""), 10);
+      let pinned = await pinQuality(base.url, ref2);
+      // v1.8.8: si no pude leer el master pero el resolver informa calidad, NO descarto (como 1.8.2).
+      if (!pinned && q >= MIN_HEIGHT) { pinned = { url: base.url, height: Math.min(q, cap), muxed: true }; log("uso quality del resolver", q); }
+      if (!pinned) return null;
       const main = streamFromPinned(pinned, ref2, label, base);
       const healthy = pinned.muxed === false ? true : await streamHealthy(main.url, ref2);
       return { main: main, res: res, pinned: pinned, healthy: healthy };
     });
-    let capMuxHealthy = null, muxHealthy = null, capMuxAny = null, muxAny = null, masterAny = null;
+    let capMuxHealthy = null, muxHealthy = null, capMuxAny = null, muxAny = null, masterAny = null, unknownAny = null;
     for (const e of entries) {
       if (!e) continue;
       if (e.pinned.height === cap && e.pinned.muxed) { if (!capMuxAny) capMuxAny = e; if (!capMuxHealthy && e.healthy) capMuxHealthy = e; }
       else if (e.pinned.muxed && e.pinned.height >= MIN_HEIGHT) { if (!muxAny) muxAny = e; if (!muxHealthy && e.healthy) muxHealthy = e; }
       else if (!e.pinned.muxed && !masterAny) masterAny = e;
+      else if (e.pinned.muxed && !unknownAny) unknownAny = e;
     }
-    const pick = capMuxHealthy || muxHealthy || capMuxAny || muxAny || masterAny;
+    const pick = capMuxHealthy || muxHealthy || capMuxAny || muxAny || masterAny || unknownAny;
     if (pick) { pick.main._healthy = pick.healthy; log("resolver OK", (pick.main.url || "").slice(0, 55)); return attachSubs(pick.main, pick.res); }
     log("resolver sin candidatos");
     return null;
@@ -214,7 +219,7 @@ function pediaPath(o, isSeries, imdb) { return isSeries ? "/vidurl/"+imdb+"-"+Nu
 function streamKey(path, lang, p) { return "st:" + path + ":" + lang + ":" + (p || ""); }
 function cleanStream(s) { delete s._server; delete s._height; delete s._muxed; delete s._healthy; return s; }
 async function getImdb(o, isSeries) { const ck = "im:" + o.k + ":" + o.t; const c = sget(ck); if (c && c.imdb) return c.imdb; if (o.imdb) { sset(ck, { imdb: o.imdb }, IMDB_TTL); return o.imdb; } const d = isSeries ? await tmdb("/tv/"+o.t+"/external_ids", {}) : await tmdb("/movie/"+o.t, {}); const imdb = d && d.imdb_id; if (imdb) sset(ck, { imdb: imdb }, IMDB_TTL); return imdb; }
-async function getPedia(path, lang) { const ck = "pd:" + path + ":" + lang; const c = sget(ck); if (c && c.at && Date.now() - c.at < CACHE_TTL && Array.isArray(c.all)) return c; let html = null; for (let a = 0; a < 2 && !html; a++) { try { html = await getText(PEDIA + path, { "User-Agent": UA, "Referer": PEDIA + "/", "Accept": "text/html,application/xhtml+xml" }, PEDIA_MS, MAX_BYTES_HTML); } catch (e) { html = null; } } if (!html) return null; const pk = extractPedia(html); if (!pk) return null; const embeds = pickEmbeds(pk.arr, lang); const all = embeds.filter((s) => s && s.servername).map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: serverLabel(srv.servername) + " · " + langLabelOf(lang) })).filter((x) => x.url); const out = { at: Date.now(), keyHex: pk.keyHex, embeds: embeds, all: all }; sset(ck, out, CACHE_TTL); return out; }
+async function getPedia(path, lang) { const ck = "pd:" + path + ":" + lang; const c = sget(ck); if (c && c.at && Date.now() - c.at < PEDIA_TTL && Array.isArray(c.all)) return c; let html = null; for (let a = 0; a < 2 && !html; a++) { try { html = await getText(PEDIA + path, { "User-Agent": UA, "Referer": PEDIA + "/", "Accept": "text/html,application/xhtml+xml" }, PEDIA_MS, MAX_BYTES_HTML); } catch (e) { html = null; } } if (!html) return null; const pk = extractPedia(html); if (!pk) return null; const embeds = pickEmbeds(pk.arr, lang); const all = embeds.filter((s) => s && s.servername).map((srv) => ({ srv: srv, url: decryptLink(srv.link, pk.keyHex), label: serverLabel(srv.servername) + " · " + langLabelOf(lang) })).filter((x) => x.url); const out = { at: Date.now(), keyHex: pk.keyHex, embeds: embeds, all: all }; sset(ck, out, PEDIA_TTL); return out; }
 function altsFor(done, o, embeds, lang) { const ll = langLabelOf(lang); return (embeds || []).filter((s) => s && s.servername && s.servername !== done).slice(0, 8).map((s) => ({ label: serverLabel(s.servername) + " · " + ll, ref: pack(Object.assign({}, o, { p: s.servername, lang: lang })) })); }
 export async function prepare(ref) { try { const o = unpack(ref); if (!o.t) return; const isSeries = o.k === "series"; const lang = o.lang || "LAT"; const imdb = await getImdb(o, isSeries); if (!imdb) return; const path = pediaPath(o, isSeries, imdb); await getPedia(path, lang); log("prepare warm pedia", path); } catch (e) {} }
 export async function resolve(ref) {

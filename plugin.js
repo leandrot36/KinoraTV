@@ -1,9 +1,11 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.8.6 — REVERT a la seleccion que SI funcionaba (1.7.9/1.7.11) + solo mejoras de velocidad.
-//   * pinQuality SIEMPRE se ejecuta (sin atajo de quality): detecta TYPE=AUDIO y devuelve el MASTER (muxed:false).
-//   * SIN audioTracks: Kino une el audio del master por su cuenta (como en 1.7.9).
-//   * Sonda CONSERVADORA: master=>true; duda=>true; solo 404 confirmado=>false. Nunca descarta el unico candidato.
-//   * Velocidad: cache+prepare, resolver sin tope, 3 espejos en paralelo, timeouts, maxBytes, TV sin browser, 2a ola.
+// KinoraTv v1.8.7 — vuelve al enfoque RAPIDO y 1080 FIJO de la 1.8.2:
+//   * Audio separado: fija la variante 1080 y pega el audio con audioTracks (Kino lo une) => 1080 sin ABR que baje a 720.
+//     El master con audio queda SOLO como ultimo recurso si no hay variante >=720.
+//   * CACHE_TTL 60s: la caché ya no entrega enlaces caducados (la tormenta de 404 de Simpsons/Swapped).
+//   * Sonda conservadora (como 1.7.9): master=>true, duda=>true, solo 404 confirmado=>false. Nunca descarta el unico candidato.
+//   * Velocidad: prepare/preload, cache, resolver sin tope de 7s, 3 espejos en paralelo, timeouts, maxBytes,
+//     TV sin navegador oculto, segunda ola de servidores, Pedia con timeout+reintento.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
@@ -19,7 +21,7 @@ const MAX_BYTES_HTML = 262144;
 const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 3;
-const CACHE_TTL = 3 * 60 * 1000;
+const CACHE_TTL = 60 * 1000;
 const IMDB_TTL = 7 * 24 * 3600 * 1000;
 const HOME_TTL = 30 * 60 * 1000;
 const HOME_CONC = 4;
@@ -84,7 +86,6 @@ function unpackPE(src) { const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.sp
 function findPackedM3u8(up) { if (!up) return null; for (const k of ["hls4", "hls3", "hls2"]) { const m = new RegExp('"' + k + '"\\s*:\\s*"(https?:[^"]+)"').exec(up); if (m) return m[1].replace(/\\\//g, "/"); } let m = /file\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/.exec(up); if (m) return m[1].replace(/\\\//g, "/"); m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/.exec(up); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function findM3u8(html) { let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
-// Sonda CONSERVADORA (como 1.7.9): master => true; duda => true; solo 404 confirmado => false.
 async function streamHealthy(variantUrl, referer) {
   try {
     if (isBadHost(variantUrl)) return false;
@@ -102,16 +103,23 @@ async function streamHealthy(variantUrl, referer) {
     return true;
   } catch (e) { return true; }
 }
-// pinQuality de 1.7.9: SIEMPRE se ejecuta; con TYPE=AUDIO devuelve el MASTER (muxed:false).
 async function pinQuality(url, referer) {
   try {
     const cap = qualityCap();
     const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS, MAX_BYTES_PLAYLIST);
     if (!body) return { url: url, height: 0, muxed: true };
     if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
-    if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) { log("master multi-idioma (audio): ultimo recurso"); return { url: url, height: 0, muxed: false }; }
     const lines = body.split(/\r?\n/); let best = null;
-    for (let i = 0; i < lines.length; i++) { if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue; const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1]; if (!next || next.indexOf("#") === 0) continue; const h = res ? Number(res[2]) : 0; if (h > cap) continue; if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) }; }
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
+      const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
+      if (!next || next.indexOf("#") === 0) continue;
+      const h = res ? Number(res[2]) : 0; if (h > cap) continue;
+      if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
+    }
+    const am = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI="([^"]+)"/.exec(body);
+    if (am && best && best.h >= MIN_HEIGHT) { log("pin", best.h + "p + audio pegado"); return { url: best.url, height: best.h, muxed: true, audio: resolveUrl(url, am[1]) }; }
+    if (am) { log("master audio (ultimo recurso)"); return { url: url, height: 0, muxed: false }; }
     if (!best) return { url: url, height: 0, muxed: true };
     if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }
     log("pinned", best.h + "p");
@@ -119,7 +127,18 @@ async function pinQuality(url, referer) {
   } catch (e) { return null; }
 }
 function mirrorUrls(url) { let h; try { h = new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return []; } const idm = /\/(?:embed|e|v|d)\/([A-Za-z0-9]+)/.exec(url); if (!idm) return []; const id = idm[1]; const out = []; if (VIDHIDE_FAM.test(h)) { for (const m of VIDHIDE_MIRRORS) { if (m !== h) { out.push("https://" + m + "/v/" + id); out.push("https://" + m + "/embed/" + id); } } } else if (WISH_FAM.test(h)) { for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); } } return out.slice(0, 3); }
-function streamFromPinned(pinned, referer, label, baseStream) { let s; if (baseStream) { s = baseStream; s.url = pinned.url; } else { s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: referer, "User-Agent": UA } }; } if (!s.mime) s.mime = HLS_MIME; if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA }; if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48); else if (pinned.muxed === false) s.label = (label + " · master audio").slice(0, 48); if (!s.label || s.label.indexOf("undefined") >= 0) s.label = (label || "Servidor").slice(0, 48); s._height = pinned.height; s._muxed = pinned.muxed; return s; }
+function streamFromPinned(pinned, referer, label, baseStream) {
+  let s;
+  if (baseStream) { s = baseStream; s.url = pinned.url; } else { s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: referer, "User-Agent": UA } }; }
+  if (!s.mime) s.mime = HLS_MIME;
+  if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA };
+  if (pinned.audio) s.audioTracks = [{ lang: "es", url: pinned.audio, label: "Latino" }];
+  if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48);
+  else if (pinned.muxed === false) s.label = (label + " · master audio").slice(0, 48);
+  if (!s.label || s.label.indexOf("undefined") >= 0) s.label = (label || "Servidor").slice(0, 48);
+  s._height = pinned.height; s._muxed = pinned.muxed;
+  return s;
+}
 async function viaDirect(embedUrl, referer, label) {
   const urls = [embedUrl].concat(mirrorUrls(embedUrl));
   const cap = qualityCap();
@@ -144,7 +163,6 @@ async function probeResolver() { if (_resolverUp !== null) return _resolverUp; t
 async function rankEmbeds(dec) { try { const urls = dec.map((x) => x.url); const r = await kino.plugins.call("resolver", "rank", { urls: urls }); const sc = r && Array.isArray(r.scores) ? r.scores : null; if (sc && sc.length === urls.length) { const kept = dec.map((x, i) => ({ x: x, s: typeof sc[i] === "number" ? sc[i] : 0 })).filter((o) => o.s >= 0); kept.sort((a, b) => b.s - a.s); if (kept.length) return { list: kept.map((o) => o.x), allowed: true }; } return { list: dec, allowed: true }; } catch (e) { const code = e && e.code ? e.code : ""; if (code === "not_allowed") return { list: dec, allowed: false }; return { list: dec, allowed: true }; } }
 function resolverStream(s, defaultReferer, baseLabel) { if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null; if (s.kind === "bytes") return null; const hdrs = {}; if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); } if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer; if (!hdrs.Referer) hdrs.Referer = defaultReferer; if (!hdrs["User-Agent"]) hdrs["User-Agent"] = UA; const stream = { url: s.url, headers: hdrs }; const mime = s.mime || (s.kind === "hls" ? HLS_MIME : mimeGuess(s.url)); if (mime) stream.mime = mime; let label = baseLabel; if (s.server) label += " · " + serverLabel(String(s.server).toLowerCase()); stream.label = label.slice(0, 48); return stream; }
 function attachSubs(stream, res) { if (stream && res && Array.isArray(res.subtitles) && res.subtitles.length) stream.subtitles = res.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" })); return stream; }
-// viaResolver de 1.7.9/1.7.11: SIEMPRE pinQuality (sin atajo), categorias y master como ultimo recurso.
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
   try {

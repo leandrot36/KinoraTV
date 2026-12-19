@@ -1,22 +1,23 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.9.0",
+  "version": "1.11.2",
   "apiVersion": 31,
   "browser": false,
   "entry": "plugin.js",
   "icon": "icon.png",
   "categories": ["movies", "series"],
-  "description": "Películas y series en latino hasta 1080p. Usa el motor universal de hosters para desbloquear Vidhide/Voe/Streamwish.",
+  "description": "Películas y series en latino hasta 1080p. videoapi.la (prioridad) + PelisPedia (respaldo).",
   "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [
     "pelispedia.mov", "*.pelispedia.mov",
-    "morencius.com", "*.morencius.com",
     "pelismart.mov", "*.pelismart.mov",
+    "morencius.com", "*.morencius.com",
     "embed69.org", "*.embed69.org",
     "vidhide.com", "*.vidhide.com",
     "voe.sx", "*.voe.sx",
     "streamwish.org", "*.streamwish.org",
+    "videoapi.la", "vimeos.net", "*.vimeos.net",
     "api.themoviedb.org", "image.tmdb.org"
   ],
   "streamHosts": "any",
@@ -38,6 +39,7 @@
       { "value": "1080", "label": "1080p Full HD (recomendada)" },
       { "value": "720", "label": "720p HD" }
     ]},
+    { "key": "otros", "label": "Otros", "type": "section" },
     { "key": "tmdbKey", "label": "Llave de TMDB (solo Kino antiguo)", "type": "text", "hint": "Opcional. Los nuevos ya la tienen." }
   ]
 }

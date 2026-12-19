@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.7.11",
+  "version": "1.8.1",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",
@@ -20,7 +20,7 @@
   ],
   "streamHosts": "any",
   "fetchHosts": "any",
-  "capabilities": ["search", "home", "browse", "episodes", "resolve"],
+  "capabilities": ["search", "home", "browse", "episodes", "resolve", "storageLarge"],
   "recommends": ["xuper-plugin/kino-plugin-kino-resolver"],
   "consumes": {
     "resolver": {

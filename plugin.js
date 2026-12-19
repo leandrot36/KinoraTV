@@ -1,13 +1,15 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.5 — SIN GRACE CORTO: el grace de 6s (que empezo a correr al arreglar
-//   sleepMs en 1.7.4) cerraba la busqueda ANTES de que llegara el 1080 multiplexado
-//   (suele llegar a los 12-26s por el retry del resolver) => 720 y menos servidores.
-//   Nueva regla: 1080-muxed se entrega al instante; si no, se espera a que terminen
-//   TODAS las vias; tope duro 26s (deadline real) entrega el mejor fallback disponible.
-// Mantiene: sleepMs encadenado (kino.sleep capado 5s), master multi-idioma como ultimo
-//   recurso con audio, sonda 404 confirmada en muxed, alternatives respetan servidor
-//   (o.p) y hasta 8, rank, not_allowed, carrera direct||resolver, retry timeout/network,
-//   descarte <720, AES propio, home 30 secciones, icono, scopedSearch por ambito.
+// KinoraTv v1.7.6 — MENU DE SERVIDORES RESTAURADO:
+//   * alternatives SIEMPRE desde la lista COMPLETA de servidores del titulo (hasta 8),
+//     excluyendo solo el que suena ahora; tambien al resolver una alternativa (o.p),
+//     para que el menu nunca quede en "servidor actual" solo.
+//   * log "servidor actual: X | alternatives: N" para diagnostico.
+//   * Etiqueta del stream actual con nombre de servidor + "· 1080p/720p" o
+//     "· master audio" (multi-idioma, ultimo recurso).
+// Mantiene: prioridad 1080-muxed > muxed > master multi-idioma; sonda 404 confirmada;
+//   deadline 26s con sleepMs encadenado; descarte <720; rank; not_allowed; carrera
+//   direct||resolver; retry timeout/network; AES propio; home 30 secciones; icono;
+//   scopedSearch por ambito; sin byteSource ni toggles.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -477,9 +479,6 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.7.5: SIN grace. 1080-muxed => inmediato. Si no, espera a que terminen TODAS las
-// vias (pending 0) o al deadline 26s (entrega el mejor fallback). Asi el 1080 que llega
-// tarde (retry del resolver) no se pierde y las alternatives quedan completas.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
@@ -668,15 +667,21 @@ export async function resolve(ref) {
   if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
 
   if (stream) {
-    const srvName = stream._server;
+    const srvName = stream._server || o.p || null;
     delete stream._server; delete stream._height; delete stream._muxed;
     stream.expiresInSeconds = 7200;
-    if (!o.p) stream.alternatives = altsFor(srvName, o, dec.slice(0, 8), lang);
+    // v1.7.6: alternatives SIEMPRE, desde la lista completa de servidores del titulo
+    const alts = altsFor(srvName, o, embeds, lang);
+    if (alts.length) stream.alternatives = alts;
+    log("servidor actual:", srvName || "(navegador)", "| alternatives:", alts.length);
     return stream;
   }
   throw kino.error("not_found", "sin stream " + embeds.map((e)=>e.servername).join(","), { userMessage: resolverOk ? MSG_NEEDS_BROWSER : MSG_NO_RESOLVER });
 }
 function altsFor(done, o, embeds, lang) {
   const langLabel = langLabelOf(lang);
-  return embeds.filter((s) => s && s.servername && s.servername !== done).map((s) => ({ label: serverLabel(s.servername) + " · " + langLabel, ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));
+  return embeds
+    .filter((s) => s && s.servername && s.servername !== done)
+    .slice(0, 8)
+    .map((s) => ({ label: serverLabel(s.servername) + " · " + langLabel, ref: pack(Object.assign({}, o, { p: s.servername, lang })) }));
 }

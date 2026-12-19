@@ -6,6 +6,7 @@
   "browser": true,
   "entry": "plugin.js",
   "icon": "icon.png",
+  "categories": ["movies", "series"],
   "description": "Películas y series en latino hasta 1080p. Usa el motor universal de hosters para desbloquear Vidhide/Voe/Streamwish.",
   "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [

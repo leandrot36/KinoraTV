@@ -1,9 +1,9 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "apiVersion": 31,
-  "browser": true,
+  "browser": false,
   "entry": "plugin.js",
   "icon": "icon.png",
   "categories": ["movies", "series"],

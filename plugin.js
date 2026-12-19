@@ -1,14 +1,14 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.8 — RESILIENCIA ANTE CDN/RED CAIDOS:
-//   * Si la alternativa elegida (o.p) no resuelve, se reintenta con TODOS los servidores
-//     antes de dar error (evita el "sin stream" cuando un servidor cae puntualmente).
-//   * Cache de hosts con 404 confirmado (90s): no se re-sonda ni se re-elige un CDN muerto.
-//   * Sonda de 1 segmento (menos peticiones al CDN rotativo) y deadlines 20s + prorroga 6s
-//     (streams mas frescos al abrir).
+// KinoraTv v1.7.9 — NINGUNA SONDA PUEDE ABORTAR UN RESOLVE:
+//   * streamHealthy: try/catch total. Host inaccesible => false + cache mala (90s);
+//     segmento 404 confirmado => false; cualquier otra excepcion => true (conservador).
+//   * pinQuality: excepcion => null (salta el candidato, no aborta el bucle).
+//   * viaDirect: fetch de pagina embebida con try/catch (un mirror caido no tumba la cadena).
+//   * resolve: fetch de PelisPedia con try/catch => error "unavailable" con mensaje claro.
 // Mantiene: prioridad 1080-muxed > muxed > master multi-idioma (audio, ultimo recurso);
-//   alternatives siempre desde la lista completa y respetando o.p; etiqueta "master audio";
-//   descarte <720; rank; not_allowed; carrera direct||resolver; retry timeout/network;
-//   sleepMs encadenado; AES propio; home 30 secciones; icono; scopedSearch por ambito.
+//   alternatives completas y respetando o.p; reintento amplio si o.p falla; cache hosts
+//   malos; deadlines 20s + prorroga 6s con sleepMs; descarte <720; rank; not_allowed;
+//   carrera direct||resolver; retry timeout/network; AES propio; home 30 secciones; icono.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -46,7 +46,6 @@ function sleepMs(ms) {
   });
 }
 
-// ---- cache de hosts con 404 confirmado ----
 const BAD_HOSTS = {};
 function hostOf(url) { try { return new URL(url).hostname; } catch (e) { return ""; } }
 function isBadHost(url) { const h = hostOf(url); const t = BAD_HOSTS[h]; return !!t && (Date.now() - t) < BAD_HOST_TTL_MS; }
@@ -263,50 +262,68 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
-// v1.7.8: 1 segmento + cache de hosts muertos
 async function streamHealthy(variantUrl, referer) {
-  if (isBadHost(variantUrl)) { log("host en cache mala", hostOf(variantUrl)); return false; }
-  const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
-  if (!body) return true;
-  if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
-  const lines = body.split(/\r?\n/); let seg = null;
-  for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
-  if (!seg) return true;
-  const abs = resolveUrl(variantUrl, seg);
   try {
-    let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+    if (isBadHost(variantUrl)) { log("host en cache mala", hostOf(variantUrl)); return false; }
+    let body;
+    try {
+      body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
+    } catch (e) {
+      log("host inaccesible en sonda", hostOf(variantUrl));
+      markBadHost(variantUrl);
+      return false;
+    }
+    if (!body) return true;
+    if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
+    const lines = body.split(/\r?\n/); let seg = null;
+    for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
+    if (!seg) return true;
+    const abs = resolveUrl(variantUrl, seg);
+    let r;
+    try {
+      r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+    } catch (e) { return true; }
     let st = r && r.status;
     if (st === 404 || st === 410) {
-      r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
-      st = r && r.status;
+      try {
+        r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
+        st = r && r.status;
+      } catch (e) { return true; }
     }
     if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); markBadHost(abs); return false; }
     return true;
-  } catch (e) { return true; }
+  } catch (e) {
+    return true;
+  }
 }
 
 async function pinQuality(url, referer) {
-  const cap = qualityCap();
-  const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
-  if (!body) return { url: url, height: 0, muxed: true };
-  if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
-  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
-    log("master multi-idioma: master REAL (audio), ULTIMO recurso");
-    return { url: url, height: 0, muxed: false };
+  try {
+    const cap = qualityCap();
+    const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS);
+    if (!body) return { url: url, height: 0, muxed: true };
+    if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
+    if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/.test(body)) {
+      log("master multi-idioma: master REAL (audio), ULTIMO recurso");
+      return { url: url, height: 0, muxed: false };
+    }
+    const lines = body.split(/\r?\n/); let best = null;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
+      const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
+      if (!next || next.indexOf("#") === 0) continue;
+      const h = res ? Number(res[2]) : 0;
+      if (h > cap) continue;
+      if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
+    }
+    if (!best) return { url: url, height: 0, muxed: true };
+    if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }
+    log("pinned", best.h + "p", best.url.slice(0, 50));
+    return { url: best.url, height: best.h, muxed: true };
+  } catch (e) {
+    log("pinQuality err", (e && e.message) || e);
+    return null;
   }
-  const lines = body.split(/\r?\n/); let best = null;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].indexOf("#EXT-X-STREAM-INF:") !== 0) continue;
-    const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]); const next = lines[i+1];
-    if (!next || next.indexOf("#") === 0) continue;
-    const h = res ? Number(res[2]) : 0;
-    if (h > cap) continue;
-    if (!best || h > best.h) best = { h: h, url: resolveUrl(url, next) };
-  }
-  if (!best) return { url: url, height: 0, muxed: true };
-  if (best.h < MIN_HEIGHT) { log("pin descarta lowq", best.h); return null; }
-  log("pinned", best.h + "p", best.url.slice(0, 50));
-  return { url: best.url, height: best.h, muxed: true };
 }
 
 function mirrorUrls(url) {
@@ -341,7 +358,10 @@ async function viaDirect(embedUrl, referer, label) {
   const urls = [embedUrl].concat(mirrorUrls(embedUrl));
   let firstNoHealthy = null;
   for (const u of urls) {
-    const eh = await getText(u, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" }, FETCH_MS);
+    let eh = null;
+    try {
+      eh = await getText(u, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" }, FETCH_MS);
+    } catch (e) { eh = null; }
     if (!eh) continue;
     let m3u8 = findM3u8(eh);
     if (!m3u8) {
@@ -665,7 +685,12 @@ export async function resolve(ref) {
   if (!imdb) throw kino.error("not_found", "sin imdb", { userMessage: "PelisPedia no encontró el título." });
 
   const path = isSeries ? "/vidurl/"+imdb+"-"+Number(o.s||1)+"x"+String(Number(o.e||1)).padStart(2,"0")+"/" : "/vidurl/"+imdb+"/";
-  const html = await getText(PEDIA + path, { "User-Agent": UA, "Referer": PEDIA + "/", "Accept": "text/html,application/xhtml+xml" });
+  let html = null;
+  try {
+    html = await getText(PEDIA + path, { "User-Agent": UA, "Referer": PEDIA + "/", "Accept": "text/html,application/xhtml+xml" });
+  } catch (e) {
+    throw kino.error("unavailable", "pedia sin red", { userMessage: "PelisPedia no respondió (red). Reintenta en unos segundos." });
+  }
   if (!html) throw kino.error("not_found", "pedia sin html", { userMessage: "PelisPedia no respondió. Reintenta." });
   const pk = extractPedia(html);
   if (!pk) throw kino.error("not_found", "sin dataLink", { userMessage: "PelisPedia cambió su formato. Reintenta en unos días." });
@@ -687,7 +712,6 @@ export async function resolve(ref) {
   }
 
   let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk);
-  // v1.7.8: si la alternativa elegida no dio nada, reintento con TODOS los servidores
   if (!stream && o.p && all.length > dec.length) {
     log("alternative sin stream; reintento con todos los servidores");
     stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk);

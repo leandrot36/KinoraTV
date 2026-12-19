@@ -1,7 +1,7 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "apiVersion": 31,
   "browser": true,
   "entry": "plugin.js",

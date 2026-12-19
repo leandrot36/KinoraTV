@@ -1,23 +1,20 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.4 — FIX CRITICO: kino.sleep esta capado a 5000ms (contract.json),
-//   asi que grace(7s) y deadline(15s) de 1.7.3 NUNCA corrian. Ahora sleepMs() encadena
-//   tramos <=5s: grace 6s y deadline 18s REALES.
-//   * deadline 18s: si hay fallback (master con audio o muxed) y pasa el tope, se
-//     entrega YA (stream mas fresco, menos "cargando video" por CDN lento).
-//   * grace 6s: para mejorar un 720-muxed a 1080-muxed.
-//   * Timeouts de fetch/sonda recortados (3.5s/2.5s) => menos latencia, tokens mas frescos.
-// Mantiene: 1080-muxed fijo con audio cuando existe; master multi-idioma (audio) como
-//   ultimo recurso; sonda 404 confirmada; alternatives respetan servidor (o.p) y hasta 8;
-//   rank, not_allowed, carrera direct||resolver, retry timeout/network, descarte <720,
-//   AES propio, home 30 secciones, icono, scopedSearch por ambito, sin byteSource/toggles.
+// KinoraTv v1.7.5 — SIN GRACE CORTO: el grace de 6s (que empezo a correr al arreglar
+//   sleepMs en 1.7.4) cerraba la busqueda ANTES de que llegara el 1080 multiplexado
+//   (suele llegar a los 12-26s por el retry del resolver) => 720 y menos servidores.
+//   Nueva regla: 1080-muxed se entrega al instante; si no, se espera a que terminen
+//   TODAS las vias; tope duro 26s (deadline real) entrega el mejor fallback disponible.
+// Mantiene: sleepMs encadenado (kino.sleep capado 5s), master multi-idioma como ultimo
+//   recurso con audio, sonda 404 confirmada en muxed, alternatives respetan servidor
+//   (o.p) y hasta 8, rank, not_allowed, carrera direct||resolver, retry timeout/network,
+//   descarte <720, AES propio, home 30 secciones, icono, scopedSearch por ambito.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const GRACE_MS = 6000;
-const RESOLVE_DEADLINE_MS = 18000;
+const RESOLVE_DEADLINE_MS = 26000;
 const FETCH_MS = 3500;
 const PROBE_MS = 2500;
 const MAX_EMBEDS = 8;
@@ -32,7 +29,6 @@ const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu apar
 
 function serverLabel(name) { return SERVER_LABEL[name] || (name ? String(name) : "Servidor"); }
 function langLabelOf(lang) { return LANG_LABEL[lang] || "Latino"; }
-// kino.sleep esta capado a 5000ms: encadenar tramos para esperas largas
 function sleepMs(ms) {
   return new Promise((res) => {
     let left = ms;
@@ -481,17 +477,15 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
-// v1.7.4: grace y deadline con sleepMs (kino.sleep capado a 5s) => ahora SI corren.
+// v1.7.5: SIN grace. 1080-muxed => inmediato. Si no, espera a que terminen TODAS las
+// vias (pending 0) o al deadline 26s (entrega el mejor fallback). Asi el 1080 que llega
+// tarde (retry del resolver) no se pierde y las alternatives quedan completas.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null, grace = false, deadline = false;
+    let pending = tasks.length, settled = false, fallback = null, deadline = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
-    const startGrace = () => {
-      if (grace) return; grace = true;
-      sleepMs(GRACE_MS).then(() => { if (!settled) finish(); });
-    };
     sleepMs(RESOLVE_DEADLINE_MS).then(() => { deadline = true; if (!settled && fallback) finish(); });
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
@@ -499,7 +493,6 @@ function firstValidPreferring(tasks, cap) {
         if (scoreOf(res, cap) === IDEAL && !deadline) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
         if (deadline) { finish(); return; }
-        if (res._muxed !== false) startGrace();
       }
       pending -= 1; if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));

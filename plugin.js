@@ -1,15 +1,14 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.7.6 — MENU DE SERVIDORES RESTAURADO:
-//   * alternatives SIEMPRE desde la lista COMPLETA de servidores del titulo (hasta 8),
-//     excluyendo solo el que suena ahora; tambien al resolver una alternativa (o.p),
-//     para que el menu nunca quede en "servidor actual" solo.
-//   * log "servidor actual: X | alternatives: N" para diagnostico.
-//   * Etiqueta del stream actual con nombre de servidor + "· 1080p/720p" o
-//     "· master audio" (multi-idioma, ultimo recurso).
-// Mantiene: prioridad 1080-muxed > muxed > master multi-idioma; sonda 404 confirmada;
-//   deadline 26s con sleepMs encadenado; descarte <720; rank; not_allowed; carrera
-//   direct||resolver; retry timeout/network; AES propio; home 30 secciones; icono;
-//   scopedSearch por ambito; sin byteSource ni toggles.
+// KinoraTv v1.7.7 — DOS REFUERZOS CONTRA CDN ROTATIVOS:
+//   * Sonda de salud de 2 segmentos (1o y 3o): descarta mirrors que sirven el arranque
+//     pero tienen el resto muerto (caso "cargando video" con manifiesto parseado).
+//   * Prorroga de 8s (tope 34s) si a los 26s lo unico que hay es un master multi-idioma
+//     y aun quedan jobs en vuelo que podrian traer un 1080 fijo => menos "master audio"
+//     prematuro en titulos que si tienen muxed (Odisea).
+// Mantiene: prioridad 1080-muxed > muxed > master multi-idioma (ultimo recurso, audio);
+//   alternatives siempre desde la lista completa y respetando o.p; etiqueta "master audio";
+//   descarte <720; rank; not_allowed; carrera direct||resolver; retry timeout/network;
+//   sleepMs encadenado (kino.sleep capado 5s); AES propio; home 30 secciones; icono.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
@@ -17,6 +16,7 @@ const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const RESOLVE_DEADLINE_MS = 26000;
+const DEADLINE_EXTENSION_MS = 8000;
 const FETCH_MS = 3500;
 const PROBE_MS = 2500;
 const MAX_EMBEDS = 8;
@@ -256,24 +256,29 @@ function findM3u8(html) {
 }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
 
+// v1.7.7: sonda de 2 segmentos (1o y 3o) para cazar CDN que sirven el arranque y no el resto
 async function streamHealthy(variantUrl, referer) {
   const body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS);
   if (!body) return true;
   if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
-  const lines = body.split(/\r?\n/); let seg = null;
-  for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
-  if (!seg) return true;
-  const abs = resolveUrl(variantUrl, seg);
-  try {
-    let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
-    let st = r && r.status;
-    if (st === 404 || st === 410) {
-      r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
-      st = r && r.status;
-    }
-    if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); return false; }
-    return true;
-  } catch (e) { return true; }
+  const lines = body.split(/\r?\n/);
+  const segs = [];
+  for (const l of lines) { if (l && l.charAt(0) !== "#") { segs.push(l); if (segs.length >= 3) break; } }
+  if (!segs.length) return true;
+  const idxs = segs.length > 2 ? [0, 2] : [0];
+  for (const i of idxs) {
+    const abs = resolveUrl(variantUrl, segs[i]);
+    try {
+      let r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS });
+      let st = r && r.status;
+      if (st === 404 || st === 410) {
+        r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS });
+        st = r && r.status;
+      }
+      if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); return false; }
+    } catch (e) { /* blip de red: no descarto */ }
+  }
+  return true;
 }
 
 async function pinQuality(url, referer) {
@@ -479,21 +484,33 @@ function scoreOf(res, cap) {
   if (mux) s += 1;
   return s;
 }
+// v1.7.7: a los 26s, si lo unico que hay es un master multi-idioma y aun quedan jobs
+// en vuelo, da 8s mas (tope 34s) antes de conformarse; si hay muxed o no queda nada, cierra.
 function firstValidPreferring(tasks, cap) {
   const IDEAL = 5;
   return new Promise((done) => {
-    let pending = tasks.length, settled = false, fallback = null, deadline = false;
+    let pending = tasks.length, settled = false, fallback = null, extended = false;
     const finish = () => { if (!settled) { settled = true; done(fallback); } };
     if (!pending) { done(null); return; }
-    sleepMs(RESOLVE_DEADLINE_MS).then(() => { deadline = true; if (!settled && fallback) finish(); });
+    const atDeadline = () => {
+      if (settled) return;
+      if (fallback && fallback._muxed === false && pending > 0 && !extended) {
+        extended = true;
+        log("prorroga 8s: esperando un 1080 fijo antes del master");
+        sleepMs(DEADLINE_EXTENSION_MS).then(atDeadline);
+        return;
+      }
+      finish();
+    };
+    sleepMs(RESOLVE_DEADLINE_MS).then(atDeadline);
     tasks.forEach((t) => t.then((res) => {
       if (settled) return;
       if (res) {
-        if (scoreOf(res, cap) === IDEAL && !deadline) { settled = true; done(res); return; }
+        if (scoreOf(res, cap) === IDEAL) { settled = true; done(res); return; }
         if (!fallback || scoreOf(res, cap) > scoreOf(fallback, cap)) fallback = res;
-        if (deadline) { finish(); return; }
       }
-      pending -= 1; if (pending === 0) finish();
+      pending -= 1;
+      if (pending === 0) finish();
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));
   });
 }
@@ -670,7 +687,6 @@ export async function resolve(ref) {
     const srvName = stream._server || o.p || null;
     delete stream._server; delete stream._height; delete stream._muxed;
     stream.expiresInSeconds = 7200;
-    // v1.7.6: alternatives SIEMPRE, desde la lista completa de servidores del titulo
     const alts = altsFor(srvName, o, embeds, lang);
     if (alts.length) stream.alternatives = alts;
     log("servidor actual:", srvName || "(navegador)", "| alternatives:", alts.length);

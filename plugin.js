@@ -1,24 +1,24 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.12.10 — FIXES criticos sobre 1.12.9:
-//   * Restauradas goodMap/bumpGood (el ReferenceError crasheaba resolve JUSTO al entregar el stream).
-//   * CACHE_TTL 10 min de nuevo (cache verificada => repeticion instantanea).
-//   * Sonda de salud imita al reproductor: GET completo pequeno con LOS MISMOS headers del stream
-//     (incluye X-XVS-Playback de vimeos). Si los segmentos no conectan => se descarta ANTES (adios
-//     "cargando video" infinito por segment_class=media status=none).
-// Mantiene: orden 1080 crudo > sintetizado > videoapi > 720 > master audio; vimeos real (POST playback).
+// KinoraTv v1.13.0 — ataca el "cargando infinito" y la lentitud:
+//   * Sonda ESTRICTA multi-segmento (primero+medio) con los HEADERS EXACTOS del reproductor:
+//     404/403/5xx en CUALQUIER segmento => descarta ANTES de entregar (adios Simpsons colgado).
+//   * videoapi sube de prioridad: si el resolver esta caido, se intenta videoapi primero
+//     (ya demuestra funcionar: "vimeos OK playback POST").
+//   * Timeouts ajustados para no quemar 30-40s en hosts lentos.
+//   * Mantiene: orden 1080 crudo>sintetizado>videoapi>720>master audio; cache 10min verificada; reintento.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const RESOLVE_DEADLINE_MS = 10000;
+const RESOLVE_DEADLINE_MS = 9000;
 const DEADLINE_EXTENSION_MS = 2000;
 const FETCH_MS = 2500;
 const PROBE_MS = 1500;
 const PEDIA_MS = 4000;
-const VIDEOAPI_MS = 8000;
+const VIDEOAPI_MS = 7000;
 const MAX_BYTES_PLAYLIST = 65536;
-const MAX_BYTES_PROBE = 2048;
+const MAX_BYTES_PROBE = 4096;
 const MAX_BYTES_HTML = 262144;
 const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
@@ -88,7 +88,6 @@ function unpackPE(src) { const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.sp
 function findPackedM3u8(up) { if (!up) return null; for (const k of ["hls4", "hls3", "hls2"]) { const m = new RegExp('"' + k + '"\\s*:\\s*"(https?:[^"]+)"').exec(up); if (m) return m[1].replace(/\\\//g, "/"); } let m = /file\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/.exec(up); if (m) return m[1].replace(/\\\//g, "/"); m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/.exec(up); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function findM3u8(html) { let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
-// v1.12.9: resolveVimeosSource REAL (portado de hosters.py)
 function _vimeosStreams(html) { const text = String(html || "").replace(/\\\/"/g, '"').replace(/\\"/g, '"'); const found = []; const re = /https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*/gi; let m; while ((m = re.exec(text)) !== null) { let u = m[0].replace(/[\\",;]+$/, ""); if (u.startsWith("http") && found.indexOf(u) < 0) found.push(u); } return found; }
 function _vimeosGrant(html) { const text = String(html || "").replace(/\\\/"/g, '"').replace(/\\"/g, '"'); const m = /"credential"\s*:\s*"([0-9a-f]{64})"/i.exec(text); return m ? { "X-XVS-Playback": m[1] } : {}; }
 function _vimeosForm(html) { const fm = /<form[^>]*id=["']playback["'][^>]*>[\s\S]*?<\/form>/i.exec(html || ""); if (!fm) return { action: "", data: {} }; const block = fm[0]; const am = /<form[^>]*\baction=["']([^"']+)["']/i.exec(block); if (!am) return { action: "", data: {} }; const data = {}; const inputs = block.match(/<input\b[^>]*>/gi) || []; for (const tag of inputs) { const nm = /\bname=["']([^"']+)["']/i.exec(tag); if (!nm) continue; const vm = /\bvalue=["']([^"']*)["']/i.exec(tag); data[nm[1]] = vm ? vm[1].replace(/&amp;/g, "&") : ""; } return { action: am[1].replace(/&amp;/g, "&"), data: data }; }
@@ -117,7 +116,8 @@ async function resolveVimeosSource(embedUrl, referer) {
   } catch (e) { log("resolveVimeosSource error", e && e.message); }
   return { streams: [], headers: {} };
 }
-// v1.12.10: sonda que IMITA al reproductor (GET completo pequeno, mismos headers del stream).
+// v1.13.0: sonda ESTRICTA. GET completo pequeno con los headers del reproductor.
+// 404/403/5xx => muerto. Prueba primer Y medio segmento.
 async function probeSeg(abs, headers) {
   for (let a = 0; a < 2; a++) {
     try {
@@ -139,6 +139,7 @@ async function streamHealthy(variantUrl, headers) {
     try { body = await getText(variantUrl, hdrs, PROBE_MS, MAX_BYTES_PLAYLIST); } catch (e) { log("host inaccesible en sonda", hostOf(variantUrl)); markBadHost(variantUrl); return false; }
     if (!body) { markBadHost(variantUrl); return false; }
     let base = variantUrl;
+    let segs = [];
     if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) {
       const ls = body.split(/\r?\n/); let v = null;
       for (let i = 0; i < ls.length; i++) { if (ls[i].indexOf("#EXT-X-STREAM-INF:") === 0) { const n = ls[i+1]; if (n && n.charAt(0) !== "#") { v = n; break; } } }
@@ -148,12 +149,16 @@ async function streamHealthy(variantUrl, headers) {
       if (!vb) { markBadHost(variantUrl); return false; }
       body = vb; base = vurl;
     }
-    const lines = body.split(/\r?\n/); let seg = null;
-    for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
-    if (!seg) return true;
-    const ok = await probeSeg(resolveUrl(base, seg), hdrs);
-    if (!ok) { log("segmento muerto", base.slice(0, 45)); markBadHost(variantUrl); }
-    return ok;
+    const lines = body.split(/\r?\n/);
+    for (const l of lines) { if (l && l.charAt(0) !== "#") segs.push(l); }
+    if (!segs.length) return true;
+    const toCheck = [segs[0]];
+    if (segs.length > 2) toCheck.push(segs[Math.floor(segs.length / 2)]);
+    for (const seg of toCheck) {
+      const ok = await probeSeg(resolveUrl(base, seg), hdrs);
+      if (!ok) { log("segmento muerto", base.slice(0, 40)); markBadHost(variantUrl); return false; }
+    }
+    return true;
   } catch (e) { return false; }
 }
 async function pinQuality(url, referer) {
@@ -388,8 +393,11 @@ export async function resolve(ref) {
   if (resolverOk) { const rk = await rankEmbeds(all); all = rk.list; resolverOk = rk.allowed; }
   let dec = all;
   if (o.p) { const chosen = all.filter((x) => x.srv.servername === o.p); if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); } }
-  let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref);
-  if (!stream && (Date.now() - t0) < 14000) { log("pausa 3s y reintento (caida transitoria)"); await sleepMs(3000); stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref); }
+  // v1.13.0: si el resolver esta caido, priorizar videoapi (rapido, ya funciona) antes que la carrera lenta.
+  let stream = null;
+  if (!resolverOk) { stream = await withCap(tryVideoapi(ref), VIDEOAPI_MS + 1000, null); if (stream) log("videoapi prioritario (resolver caido)"); }
+  if (!stream) stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref);
+  if (!stream && (Date.now() - t0) < 13000) { log("pausa 3s y reintento (caida transitoria)"); await sleepMs(3000); stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref); }
   if (!stream && o.p && all.length > dec.length) { log("alternative sin stream; reintento con todos"); stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk, ref); }
   if (!stream && dec.length > FIRST_WAVE) stream = await pickStreamFrom(dec.slice(FIRST_WAVE, MAX_EMBEDS), resolverOk, null);
   if (!stream && MASTER_POOL.length) {

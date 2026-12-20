@@ -1,13 +1,13 @@
 {
   "id": "kinoratv",
   "name": "KinoraTv",
-  "version": "1.12.3",
+  "version": "1.12.5",
   "apiVersion": 31,
   "browser": false,
   "entry": "plugin.js",
   "icon": "icon.png",
   "categories": ["movies", "series"],
-  "description": "Películas y series en latino hasta 1080p. 1080 PelisPedia > 1080 videoapi > master audio.",
+  "description": "Películas y series en latino hasta 1080p. PelisPedia + videoapi de respaldo, 1080 siempre primero.",
   "homepage": "https://github.com/leandrot36/kinoratv",
   "hosts": [
     "pelispedia.mov", "*.pelispedia.mov",

@@ -1,8 +1,10 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.12.5 — archivo completo y limpio.
-// Orden de calidad: 1080 crudo > 1080 sintetizado(+audio) > 1080 videoapi > 720 > master audio (ultimo).
-// Fuentes: PelisPedia (principal) + videoapi.la (en paralelo) + master pool verificado (ultimo).
-// Reintento ante caidas transitorias (5xx/unavailable) con pausa de 3s dentro del presupuesto de Kino.
+// KinoraTv v1.12.6 — velocidad de 1.8.2 SIN perder seguridad:
+//   * Cache de 10 min VERIFICADA: al pegar en cache se sonda el stream; si murio, se re-resuelve.
+//     => repeticiones <5s (como 1.8.2) y sin tormentas de 404 por cache vieja.
+//   * viaResolver UN solo intento (antes reintentaba y cada embed se iba a 20-26s).
+//   * videoapi: desempaqueta P.A.C.K.E.R del embed (antes decia "sin m3u8").
+//   * Orden: 1080 crudo > 1080 sintetizado(+audio) > 1080 videoapi > 720 > master audio (ultimo).
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
@@ -10,8 +12,8 @@ const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const RESOLVE_DEADLINE_MS = 10000;
 const DEADLINE_EXTENSION_MS = 2000;
-const FETCH_MS = 2500;
-const PROBE_MS = 1500;
+const FETCH_MS = 3000;
+const PROBE_MS = 1200;
 const PEDIA_MS = 4000;
 const VIDEOAPI_MS = 6000;
 const MAX_BYTES_PLAYLIST = 65536;
@@ -20,7 +22,7 @@ const MAX_BYTES_HTML = 262144;
 const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 3;
-const CACHE_TTL = 60 * 1000;
+const CACHE_TTL = 10 * 60 * 1000;
 const PEDIA_TTL = 10 * 60 * 1000;
 const IMDB_TTL = 7 * 24 * 3600 * 1000;
 const HOME_TTL = 30 * 60 * 1000;
@@ -191,34 +193,35 @@ async function probeResolver() { if (_resolverUp !== null) return _resolverUp; t
 async function rankEmbeds(dec) { try { const urls = dec.map((x) => x.url); const r = await withCap(kino.plugins.call("resolver", "rank", { urls: urls }), 1200, null); const sc = r && Array.isArray(r.scores) ? r.scores : null; if (sc && sc.length === urls.length) { const kept = dec.map((x, i) => ({ x: x, s: typeof sc[i] === "number" ? sc[i] : 0 })).filter((o) => o.s >= 0); kept.sort((a, b) => b.s - a.s); log("rank", kept.map((o) => o.x.srv.servername + ":" + o.s).join(",")); if (kept.length) return { list: kept.map((o) => o.x), allowed: true }; } return { list: dec, allowed: true }; } catch (e) { const code = e && e.code ? e.code : ""; log("rank err", code || e.message); if (code === "not_allowed") return { list: dec, allowed: false }; return { list: dec, allowed: true }; } }
 function resolverStream(s, defaultReferer, baseLabel) { if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null; if (s.kind === "bytes") { log("skip bytes stream"); return null; } const hdrs = {}; if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); } if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer; if (!hdrs.Referer) hdrs.Referer = defaultReferer; if (!hdrs["User-Agent"]) hdrs["User-Agent"] = UA; const stream = { url: s.url, headers: hdrs }; const mime = s.mime || (s.kind === "hls" ? HLS_MIME : mimeGuess(s.url)); if (mime) stream.mime = mime; let label = baseLabel; if (s.server) label += " · " + serverLabel(String(s.server).toLowerCase()); stream.label = label.slice(0, 48); return stream; }
 function attachSubs(stream, res) { if (stream && res && Array.isArray(res.subtitles) && res.subtitles.length) { stream.subtitles = res.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" })); } return stream; }
+// v1.12.6: UN solo intento (el reintento de 2 intentos duplicaba el tiempo a 20-26s por embed).
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let best = null;
-      const n = Math.min(res.streams.length, 3);
-      for (let i = 0; i < n; i++) {
-        const base = resolverStream(res.streams[i], referer, label);
-        if (!base) continue;
-        const ref2 = base.headers.Referer || referer;
-        if (isBadHost(base.url)) continue;
-        const pinned = await pinQuality(base.url, ref2);
-        if (!pinned) continue;
-        const main = streamFromPinned(pinned, ref2, label, base);
-        if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
-        if (!(await streamHealthy(pinned.url, ref2))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
-        main._healthy = true;
-        if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
-        if (best && best._height === cap) break;
-      }
-      if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
-      log("resolver sin candidatos sanos");
-      return null;
-    } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); if (code !== "timeout" && code !== "network" && code !== "unavailable") return null; }
-  }
-  return null;
+  try {
+    const t0 = Date.now();
+    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+    log("resolver call", (Date.now() - t0) + "ms");
+    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); if (res && res.error === "dead") markBadHost(embedUrl); return null; }
+    let best = null;
+    const n = Math.min(res.streams.length, 3);
+    for (let i = 0; i < n; i++) {
+      const base = resolverStream(res.streams[i], referer, label);
+      if (!base) continue;
+      const ref2 = base.headers.Referer || referer;
+      if (isBadHost(base.url)) continue;
+      const q = parseInt(String(res.streams[i].quality || ""), 10);
+      let pinned = (q >= MIN_HEIGHT) ? { url: base.url, height: Math.min(q, cap), muxed: true } : await pinQuality(base.url, ref2);
+      if (!pinned) continue;
+      const main = streamFromPinned(pinned, ref2, label, base);
+      if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
+      if (!(await streamHealthy(pinned.url, ref2))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
+      main._healthy = true;
+      if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
+      if (best && best._height === cap) break;
+    }
+    if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
+    log("resolver sin candidatos sanos");
+    return null;
+  } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); return null; }
 }
 async function tryVideoapi(ref) {
   const o = unpack(ref); const isSeries = o.k === "series";
@@ -237,9 +240,10 @@ async function tryVideoapi(ref) {
         const embR = await kino.fetch(emb, { headers: { "User-Agent": UA, "Referer": page }, timeoutMs: VIDEOAPI_MS });
         if (!embR.ok) { log("videoapi embed http", embR.status); continue; }
         const embHtml = await embR.text();
-        const m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(embHtml);
-        if (!m) { log("videoapi embed sin m3u8"); continue; }
-        const pinned = await pinQuality(m[0], emb);
+        let m3u8 = findM3u8(embHtml);
+        if (!m3u8) { const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(embHtml); if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0])); }
+        if (!m3u8) { log("videoapi embed sin m3u8"); continue; }
+        const pinned = await pinQuality(resolveUrl(emb, m3u8), emb);
         if (!pinned) continue;
         const s = streamFromPinned(pinned, emb, "videoapi", { mime: HLS_MIME, headers: { Referer: "https://vimeos.net/", "User-Agent": UA } });
         if (pinned.muxed === false) { MASTER_POOL.push(s); continue; }
@@ -334,12 +338,17 @@ export async function resolve(ref) {
   const ck = streamKey(path, lang, o.p);
   const hit = sget(ck);
   if (hit && hit.stream && hit.stream.url && Date.now() - hit.at < CACHE_TTL && !isBadHost(hit.stream.url)) {
-    const s = Object.assign({}, hit.stream);
-    s.expiresInSeconds = 7200;
-    const alts = altsFor(hit.server, o, hit.embeds, lang);
-    if (alts.length) s.alternatives = alts;
-    log("cache HIT", hit.server || hit.src, (Date.now() - t0) + "ms");
-    return s;
+    const href = (hit.stream.headers && hit.stream.headers.Referer) || PEDIA + "/";
+    if (await streamHealthy(hit.stream.url, href)) {
+      const s = Object.assign({}, hit.stream);
+      s.expiresInSeconds = 7200;
+      const alts = altsFor(hit.server, o, hit.embeds, lang);
+      if (alts.length) s.alternatives = alts;
+      log("cache HIT", hit.server || hit.src, (Date.now() - t0) + "ms");
+      return s;
+    }
+    markBadHost(hit.stream.url);
+    log("cache muerto, re-resolve", hit.server || hit.src);
   }
   let resolverOk = await probeResolver();
   const pd = await getPedia(path, lang);

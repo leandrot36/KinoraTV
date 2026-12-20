@@ -1,11 +1,11 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.13.0 — ataca el "cargando infinito" y la lentitud:
-//   * Sonda ESTRICTA multi-segmento (primero+medio) con los HEADERS EXACTOS del reproductor:
-//     404/403/5xx en CUALQUIER segmento => descarta ANTES de entregar (adios Simpsons colgado).
-//   * videoapi sube de prioridad: si el resolver esta caido, se intenta videoapi primero
-//     (ya demuestra funcionar: "vimeos OK playback POST").
-//   * Timeouts ajustados para no quemar 30-40s en hosts lentos.
-//   * Mantiene: orden 1080 crudo>sintetizado>videoapi>720>master audio; cache 10min verificada; reintento.
+// KinoraTv v1.13.1 — sobre 1.13.0:
+//   * Resolver SERIALIZADO (una llamada a la vez) + 1 intento => quita "resolver call err not_allowed"
+//     (rate-limit por saturar con llamadas paralelas) y baja el tiempo total.
+//   * FETCH_MS 4000 (pinQuality mas tolerante => menos "request took too long").
+//   * Mantiene 1.13.0: sonda estricta multi-segmento con headers del reproductor (adios cargando infinito),
+//     videoapi prioritario si resolver caido, orden 1080 crudo>sintetizado>videoapi>720>master audio,
+//     cache 10min verificada, reintento ante caidas transitorias.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
@@ -13,7 +13,7 @@ const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const RESOLVE_DEADLINE_MS = 9000;
 const DEADLINE_EXTENSION_MS = 2000;
-const FETCH_MS = 2500;
+const FETCH_MS = 4000;
 const PROBE_MS = 1500;
 const PEDIA_MS = 4000;
 const VIDEOAPI_MS = 7000;
@@ -37,6 +37,7 @@ const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu apar
 const VIDEOAPI_BASE = "https://videoapi.la";
 const VIDEOAPI_VIMEOS_RE = /https:\/\/vimeos\.net\/embed-[A-Za-z0-9]+\.html(?:\?cf=[^"'\s]*)?/gi;
 let MASTER_POOL = [];
+let _resolverLock = Promise.resolve();
 function serverLabel(name) { return SERVER_LABEL[name] || (name ? String(name) : "Servidor"); }
 function langLabelOf(lang) { return LANG_LABEL[lang] || "Latino"; }
 function sleepMs(ms) { return new Promise((res) => { let left = ms; const step = () => { const chunk = Math.min(5000, left); left -= chunk; try { kino.sleep(chunk).then(() => { if (left > 0) step(); else res(); }).catch(() => res()); } catch (e) { res(); } }; step(); }); }
@@ -116,8 +117,6 @@ async function resolveVimeosSource(embedUrl, referer) {
   } catch (e) { log("resolveVimeosSource error", e && e.message); }
   return { streams: [], headers: {} };
 }
-// v1.13.0: sonda ESTRICTA. GET completo pequeno con los headers del reproductor.
-// 404/403/5xx => muerto. Prueba primer Y medio segmento.
 async function probeSeg(abs, headers) {
   for (let a = 0; a < 2; a++) {
     try {
@@ -227,38 +226,37 @@ async function viaDirect(embedUrl, referer, label) {
   return null;
 }
 let _resolverUp = null;
-async function probeResolver() { if (_resolverUp !== null) return _resolverUp; try { await kino.plugins.call("resolver", "normalizeHost", { url: "https://probe.invalid/" }); _resolverUp = true; } catch (err) { _resolverUp = !((err && err.code) === "provider_missing"); } log("resolverUp", _resolverUp); return _resolverUp; }
-async function rankEmbeds(dec) { try { const urls = dec.map((x) => x.url); const r = await withCap(kino.plugins.call("resolver", "rank", { urls: urls }), 1200, null); const sc = r && Array.isArray(r.scores) ? r.scores : null; if (sc && sc.length === urls.length) { const kept = dec.map((x, i) => ({ x: x, s: typeof sc[i] === "number" ? sc[i] : 0 })).filter((o) => o.s >= 0); kept.sort((a, b) => b.s - a.s); log("rank", kept.map((o) => o.x.srv.servername + ":" + o.s).join(",")); if (kept.length) return { list: kept.map((o) => o.x), allowed: true }; } return { list: dec, allowed: true }; } catch (e) { const code = e && e.code ? e.code : ""; log("rank err", code || e.message); if (code === "not_allowed") return { list: dec, allowed: false }; return { list: dec, allowed: true }; } }
+async function probeResolver() { if (_resolverUp !== null) return _resolverUp; try { _resolverLock = _resolverLock.catch(() => {}).then(() => kino.plugins.call("resolver", "normalizeHost", { url: "https://probe.invalid/" })); await _resolverLock; _resolverUp = true; } catch (err) { _resolverUp = !((err && err.code) === "provider_missing"); } log("resolverUp", _resolverUp); return _resolverUp; }
+async function rankEmbeds(dec) { try { const urls = dec.map((x) => x.url); _resolverLock = _resolverLock.catch(() => {}).then(() => kino.plugins.call("resolver", "rank", { urls: urls })); const r = await withCap(_resolverLock, 1200, null); const sc = r && Array.isArray(r.scores) ? r.scores : null; if (sc && sc.length === urls.length) { const kept = dec.map((x, i) => ({ x: x, s: typeof sc[i] === "number" ? sc[i] : 0 })).filter((o) => o.s >= 0); kept.sort((a, b) => b.s - a.s); log("rank", kept.map((o) => o.x.srv.servername + ":" + o.s).join(",")); if (kept.length) return { list: kept.map((o) => o.x), allowed: true }; } return { list: dec, allowed: true }; } catch (e) { const code = e && e.code ? e.code : ""; log("rank err", code || e.message); if (code === "not_allowed") return { list: dec, allowed: false }; return { list: dec, allowed: true }; } }
 function resolverStream(s, defaultReferer, baseLabel) { if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null; if (s.kind === "bytes") { log("skip bytes stream"); return null; } const hdrs = {}; if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); } if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer; if (!hdrs.Referer) hdrs.Referer = defaultReferer; if (!hdrs["User-Agent"]) hdrs["User-Agent"] = UA; const stream = { url: s.url, headers: hdrs }; const mime = s.mime || (s.kind === "hls" ? HLS_MIME : mimeGuess(s.url)); if (mime) stream.mime = mime; let label = baseLabel; if (s.server) label += " · " + serverLabel(String(s.server).toLowerCase()); stream.label = label.slice(0, 48); return stream; }
 function attachSubs(stream, res) { if (stream && res && Array.isArray(res.subtitles) && res.subtitles.length) { stream.subtitles = res.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" })); } return stream; }
+// v1.13.1: resolver SERIALIZADO (cola _resolverLock) + 1 solo intento => evita "not_allowed" por rate-limit.
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let best = null;
-      const n = Math.min(res.streams.length, 3);
-      for (let i = 0; i < n; i++) {
-        const base = resolverStream(res.streams[i], referer, label);
-        if (!base) continue;
-        const ref2 = base.headers.Referer || referer;
-        if (isBadHost(base.url)) continue;
-        const pinned = await pinQuality(base.url, ref2);
-        if (!pinned) continue;
-        const main = streamFromPinned(pinned, ref2, label, base);
-        if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
-        if (!(await streamHealthy(pinned.url, base.headers))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
-        main._healthy = true;
-        if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
-        if (best && best._height === cap) break;
-      }
-      if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
-      log("resolver sin candidatos sanos");
-      return null;
-    } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); if (code !== "timeout" && code !== "network") return null; }
-  }
-  return null;
+  try {
+    _resolverLock = _resolverLock.catch(() => {}).then(() => kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer }));
+    const res = await _resolverLock;
+    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
+    let best = null;
+    const n = Math.min(res.streams.length, 3);
+    for (let i = 0; i < n; i++) {
+      const base = resolverStream(res.streams[i], referer, label);
+      if (!base) continue;
+      const ref2 = base.headers.Referer || referer;
+      if (isBadHost(base.url)) continue;
+      const pinned = await pinQuality(base.url, ref2);
+      if (!pinned) continue;
+      const main = streamFromPinned(pinned, ref2, label, base);
+      if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
+      if (!(await streamHealthy(pinned.url, base.headers))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
+      main._healthy = true;
+      if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
+      if (best && best._height === cap) break;
+    }
+    if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
+    log("resolver sin candidatos sanos");
+    return null;
+  } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); return null; }
 }
 async function tryVideoapi(ref) {
   const o = unpack(ref); const isSeries = o.k === "series";
@@ -393,7 +391,6 @@ export async function resolve(ref) {
   if (resolverOk) { const rk = await rankEmbeds(all); all = rk.list; resolverOk = rk.allowed; }
   let dec = all;
   if (o.p) { const chosen = all.filter((x) => x.srv.servername === o.p); if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); } }
-  // v1.13.0: si el resolver esta caido, priorizar videoapi (rapido, ya funciona) antes que la carrera lenta.
   let stream = null;
   if (!resolverOk) { stream = await withCap(tryVideoapi(ref), VIDEOAPI_MS + 1000, null); if (stream) log("videoapi prioritario (resolver caido)"); }
   if (!stream) stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref);

@@ -1,10 +1,7 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.12.6 — velocidad de 1.8.2 SIN perder seguridad:
-//   * Cache de 10 min VERIFICADA: al pegar en cache se sonda el stream; si murio, se re-resuelve.
-//     => repeticiones <5s (como 1.8.2) y sin tormentas de 404 por cache vieja.
-//   * viaResolver UN solo intento (antes reintentaba y cada embed se iba a 20-26s).
-//   * videoapi: desempaqueta P.A.C.K.E.R del embed (antes decia "sin m3u8").
-//   * Orden: 1080 crudo > 1080 sintetizado(+audio) > 1080 videoapi > 720 > master audio (ultimo).
+// KinoraTv v1.12.9 — resolveVimeosSource REAL (de hosters.py): GET embed; si no hay m3u8,
+//   POST al formulario "playback" (proof-of-work) y extrae m3u8 firmado + credencial X-XVS-Playback.
+//   Esto es lo que hacia fallar "videoapi embed sin m3u8". El resto identico a 1.12.8.
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
@@ -12,17 +9,17 @@ const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
 const RESOLVE_DEADLINE_MS = 10000;
 const DEADLINE_EXTENSION_MS = 2000;
-const FETCH_MS = 3000;
-const PROBE_MS = 1200;
+const FETCH_MS = 2500;
+const PROBE_MS = 1500;
 const PEDIA_MS = 4000;
-const VIDEOAPI_MS = 6000;
+const VIDEOAPI_MS = 8000;
 const MAX_BYTES_PLAYLIST = 65536;
 const MAX_BYTES_PROBE = 2048;
 const MAX_BYTES_HTML = 262144;
 const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
 const FIRST_WAVE = 3;
-const CACHE_TTL = 10 * 60 * 1000;
+const CACHE_TTL = 60 * 1000;
 const PEDIA_TTL = 10 * 60 * 1000;
 const IMDB_TTL = 7 * 24 * 3600 * 1000;
 const HOME_TTL = 30 * 60 * 1000;
@@ -50,8 +47,6 @@ const BAD_HOSTS = {};
 function hostOf(url) { try { return new URL(url).hostname; } catch (e) { return ""; } }
 function isBadHost(url) { const h = hostOf(url); const t = BAD_HOSTS[h]; return !!t && (Date.now() - t) < BAD_HOST_TTL_MS; }
 function markBadHost(url) { const h = hostOf(url); if (h) BAD_HOSTS[h] = Date.now(); }
-function goodMap() { return sget("gh") || {}; }
-function bumpGood(srv) { if (!srv) return; const g = goodMap(); g[srv] = Math.min(10, (g[srv] || 0) + 1); sset("gh", g, IMDB_TTL); }
 const VIDHIDE_FAM = /morencius|vidhide|filelion|lionsflix|dhcplay|dhtpre|kravaxxa|smoothpre|dintezuvio|minochinos|callistanise/i;
 const WISH_FAM = /streamwish|strwish|embedwish|wishembed|awish|dwish|mwish|wishfast|sfastwish|flaswish|obeywish|cdnwish|asnwish|flastwish|jodwish|swhoi|swdyu|wishonly|playerwish|hlswish|iplayerhls|hlsflast|ghbrisk|cybervynx|streamhg|hlsflex|hglink|hgplaycdn|vibuxer|audinifer|yuguaab/i;
 const VIDHIDE_MIRRORS = ["morencius.com", "smoothpre.com", "callistanise.com"];
@@ -87,6 +82,72 @@ function unpackPE(src) { const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.sp
 function findPackedM3u8(up) { if (!up) return null; for (const k of ["hls4", "hls3", "hls2"]) { const m = new RegExp('"' + k + '"\\s*:\\s*"(https?:[^"]+)"').exec(up); if (m) return m[1].replace(/\\\//g, "/"); } let m = /file\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/.exec(up); if (m) return m[1].replace(/\\\//g, "/"); m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/.exec(up); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function findM3u8(html) { let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
+// ── v1.12.9: resolveVimeosSource REAL (portado de hosters.py) ──
+function _vimeosStreams(html) {
+  const text = String(html || "").replace(/\\\/"/g, '"').replace(/\\"/g, '"');
+  const found = []; const re = /https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*/gi; let m;
+  while ((m = re.exec(text)) !== null) { let u = m[0].replace(/[\\",;]+$/, ""); if (u.startsWith("http") && found.indexOf(u) < 0) found.push(u); }
+  return found;
+}
+function _vimeosGrant(html) {
+  const text = String(html || "").replace(/\\\/"/g, '"').replace(/\\"/g, '"');
+  const m = /"credential"\s*:\s*"([0-9a-f]{64})"/i.exec(text);
+  return m ? { "X-XVS-Playback": m[1] } : {};
+}
+function _vimeosForm(html) {
+  const fm = /<form[^>]*id=["']playback["'][^>]*>[\s\S]*?<\/form>/i.exec(html || "");
+  if (!fm) return { action: "", data: {} };
+  const block = fm[0];
+  const am = /<form[^>]*\baction=["']([^"']+)["']/i.exec(block);
+  if (!am) return { action: "", data: {} };
+  const data = {};
+  const inputs = block.match(/<input\b[^>]*>/gi) || [];
+  for (const tag of inputs) {
+    const nm = /\bname=["']([^"']+)["']/i.exec(tag); if (!nm) continue;
+    const vm = /\bvalue=["']([^"']*)["']/i.exec(tag);
+    data[nm[1]] = vm ? vm[1].replace(/&amp;/g, "&") : "";
+  }
+  return { action: am[1].replace(/&amp;/g, "&"), data: data };
+}
+function _encodeForm(data) {
+  const parts = [];
+  for (const k in data) parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(data[k]));
+  return parts.join("&");
+}
+async function resolveVimeosSource(embedUrl, referer) {
+  const hdrBase = { "User-Agent": UA, "Referer": referer || "https://videoapi.la/", "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-419,es;q=0.9,en;q=0.8" };
+  try {
+    // Intento 1: GET directo al embed (a veces trae el m3u8 con ?cf=)
+    const r1 = await kino.fetch(embedUrl, { headers: hdrBase, timeoutMs: VIDEOAPI_MS });
+    if (r1.ok) {
+      const html1 = await r1.text();
+      let streams = _vimeosStreams(html1);
+      if (streams.length) { log("vimeos OK (directo)"); return { streams: streams, headers: _vimeosGrant(html1) }; }
+      // Intento 2: formulario playback (proof-of-work) -> POST -> m3u8 firmado
+      const form = _vimeosForm(html1);
+      if (form.action) {
+        const postUrl = resolveUrl(embedUrl, form.action);
+        try {
+          const r2 = await kino.fetch(postUrl, { method: "POST", headers: Object.assign({}, hdrBase, { "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://vimeos.net" }), body: _encodeForm(form.data), timeoutMs: VIDEOAPI_MS });
+          if (r2.ok) {
+            const html2 = await r2.text();
+            streams = _vimeosStreams(html2);
+            if (streams.length) { log("vimeos OK (playback POST)"); return { streams: streams, headers: _vimeosGrant(html2) }; }
+          }
+        } catch (e) { log("vimeos POST fail", e && e.message); }
+      }
+      // Intento 3: embed anidado dentro del HTML
+      const nested = /https?:\/\/(?:www\.)?vimeos\.net\/embed-[A-Za-z0-9]+\.html[^"'\s<>]*/i.exec(html1);
+      if (nested && nested[0] !== embedUrl) {
+        try {
+          const r3 = await kino.fetch(nested[0], { headers: Object.assign({}, hdrBase, { "Referer": embedUrl }), timeoutMs: VIDEOAPI_MS });
+          if (r3.ok) { const html3 = await r3.text(); const s3 = _vimeosStreams(html3); if (s3.length) { log("vimeos OK (anidado)"); return { streams: s3, headers: _vimeosGrant(html3) }; } }
+        } catch (e) {}
+      }
+    } else { log("vimeos page http", r1.status); }
+  } catch (e) { log("resolveVimeosSource error", e && e.message); }
+  return { streams: [], headers: {} };
+}
 async function probeSeg(abs, referer) {
   for (let a = 0; a < 2; a++) {
     try {
@@ -193,35 +254,34 @@ async function probeResolver() { if (_resolverUp !== null) return _resolverUp; t
 async function rankEmbeds(dec) { try { const urls = dec.map((x) => x.url); const r = await withCap(kino.plugins.call("resolver", "rank", { urls: urls }), 1200, null); const sc = r && Array.isArray(r.scores) ? r.scores : null; if (sc && sc.length === urls.length) { const kept = dec.map((x, i) => ({ x: x, s: typeof sc[i] === "number" ? sc[i] : 0 })).filter((o) => o.s >= 0); kept.sort((a, b) => b.s - a.s); log("rank", kept.map((o) => o.x.srv.servername + ":" + o.s).join(",")); if (kept.length) return { list: kept.map((o) => o.x), allowed: true }; } return { list: dec, allowed: true }; } catch (e) { const code = e && e.code ? e.code : ""; log("rank err", code || e.message); if (code === "not_allowed") return { list: dec, allowed: false }; return { list: dec, allowed: true }; } }
 function resolverStream(s, defaultReferer, baseLabel) { if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return null; if (s.kind === "bytes") { log("skip bytes stream"); return null; } const hdrs = {}; if (Array.isArray(s.headers)) for (const h of s.headers) { if (h && h.name && h.value != null) hdrs[h.name] = String(h.value); } if (s.referer && !hdrs.Referer) hdrs.Referer = s.referer; if (!hdrs.Referer) hdrs.Referer = defaultReferer; if (!hdrs["User-Agent"]) hdrs["User-Agent"] = UA; const stream = { url: s.url, headers: hdrs }; const mime = s.mime || (s.kind === "hls" ? HLS_MIME : mimeGuess(s.url)); if (mime) stream.mime = mime; let label = baseLabel; if (s.server) label += " · " + serverLabel(String(s.server).toLowerCase()); stream.label = label.slice(0, 48); return stream; }
 function attachSubs(stream, res) { if (stream && res && Array.isArray(res.subtitles) && res.subtitles.length) { stream.subtitles = res.subtitles.map((x) => ({ url: x.url, lang: x.lang || "es", label: x.label || "Sub" })); } return stream; }
-// v1.12.6: UN solo intento (el reintento de 2 intentos duplicaba el tiempo a 20-26s por embed).
 async function viaResolver(embedUrl, referer, label) {
   const cap = qualityCap();
-  try {
-    const t0 = Date.now();
-    const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
-    log("resolver call", (Date.now() - t0) + "ms");
-    if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); if (res && res.error === "dead") markBadHost(embedUrl); return null; }
-    let best = null;
-    const n = Math.min(res.streams.length, 3);
-    for (let i = 0; i < n; i++) {
-      const base = resolverStream(res.streams[i], referer, label);
-      if (!base) continue;
-      const ref2 = base.headers.Referer || referer;
-      if (isBadHost(base.url)) continue;
-      const q = parseInt(String(res.streams[i].quality || ""), 10);
-      let pinned = (q >= MIN_HEIGHT) ? { url: base.url, height: Math.min(q, cap), muxed: true } : await pinQuality(base.url, ref2);
-      if (!pinned) continue;
-      const main = streamFromPinned(pinned, ref2, label, base);
-      if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
-      if (!(await streamHealthy(pinned.url, ref2))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
-      main._healthy = true;
-      if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
-      if (best && best._height === cap) break;
-    }
-    if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
-    log("resolver sin candidatos sanos");
-    return null;
-  } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); return null; }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
+      if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
+      let best = null;
+      const n = Math.min(res.streams.length, 3);
+      for (let i = 0; i < n; i++) {
+        const base = resolverStream(res.streams[i], referer, label);
+        if (!base) continue;
+        const ref2 = base.headers.Referer || referer;
+        if (isBadHost(base.url)) continue;
+        const pinned = await pinQuality(base.url, ref2);
+        if (!pinned) continue;
+        const main = streamFromPinned(pinned, ref2, label, base);
+        if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
+        if (!(await streamHealthy(pinned.url, ref2))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
+        main._healthy = true;
+        if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
+        if (best && best._height === cap) break;
+      }
+      if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
+      log("resolver sin candidatos sanos");
+      return null;
+    } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); if (code !== "timeout" && code !== "network") return null; }
+  }
+  return null;
 }
 async function tryVideoapi(ref) {
   const o = unpack(ref); const isSeries = o.k === "series";
@@ -233,19 +293,20 @@ async function tryVideoapi(ref) {
     if (!r.ok) { log("videoapi page fail", r.status); return null; }
     const html = await r.text();
     const embeds = (html.match(VIDEOAPI_VIMEOS_RE) || []).map((u) => u.trim()).filter(Boolean);
+    if (!embeds.length) {
+      const mm = /vimeos\.net\/embed-([A-Za-z0-9]+)\.html/i.exec(html);
+      if (mm) embeds.push("https://vimeos.net/embed-" + mm[1] + ".html");
+    }
     if (!embeds.length) { log("videoapi no embeds"); return null; }
     const sorted = embeds.sort((a, b) => (b.indexOf("?cf=") >= 0 ? 0 : 1) - (a.indexOf("?cf=") >= 0 ? 0 : 1));
     for (const emb of sorted.slice(0, 2)) {
       try {
-        const embR = await kino.fetch(emb, { headers: { "User-Agent": UA, "Referer": page }, timeoutMs: VIDEOAPI_MS });
-        if (!embR.ok) { log("videoapi embed http", embR.status); continue; }
-        const embHtml = await embR.text();
-        let m3u8 = findM3u8(embHtml);
-        if (!m3u8) { const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(embHtml); if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0])); }
-        if (!m3u8) { log("videoapi embed sin m3u8"); continue; }
-        const pinned = await pinQuality(resolveUrl(emb, m3u8), emb);
+        const { streams, headers: sourceHeaders } = await resolveVimeosSource(emb, page);
+        if (!streams.length) { log("videoapi vimeos sin m3u8", emb.slice(0, 45)); continue; }
+        const pinned = await pinQuality(streams[0], emb);
         if (!pinned) continue;
-        const s = streamFromPinned(pinned, emb, "videoapi", { mime: HLS_MIME, headers: { Referer: "https://vimeos.net/", "User-Agent": UA } });
+        const mergedHeaders = Object.assign({ "User-Agent": UA, "Referer": "https://vimeos.net/" }, sourceHeaders || {});
+        const s = streamFromPinned(pinned, emb, "videoapi", { mime: HLS_MIME, headers: mergedHeaders });
         if (pinned.muxed === false) { MASTER_POOL.push(s); continue; }
         if (!(await streamHealthy(pinned.url, emb))) { log("videoapi host muerto"); continue; }
         s._healthy = true; s._server = "videoapi";
@@ -360,7 +421,7 @@ export async function resolve(ref) {
   let dec = all;
   if (o.p) { const chosen = all.filter((x) => x.srv.servername === o.p); if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); } }
   let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref);
-  if (!stream && (Date.now() - t0) < 9000) { log("pausa 3s y reintento (caida transitoria)"); await sleepMs(3000); stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref); }
+  if (!stream && (Date.now() - t0) < 14000) { log("pausa 3s y reintento (caida transitoria)"); await sleepMs(3000); stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref); }
   if (!stream && o.p && all.length > dec.length) { log("alternative sin stream; reintento con todos"); stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk, ref); }
   if (!stream && dec.length > FIRST_WAVE) stream = await pickStreamFrom(dec.slice(FIRST_WAVE, MAX_EMBEDS), resolverOk, null);
   if (!stream && MASTER_POOL.length) {

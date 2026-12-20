@@ -1,9 +1,10 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.12.2 — ORDEN ESTRICTO Y HOSTS SANOS:
-//   1) 1080 PelisPedia pineado y SANO (host accesible)  2) 1080 videoapi  3) master audio (ULTIMO).
-//   * Sonda: conexion fallida o 404 = host MUERTO => se descarta ANTES de entregar (adios "cargando" infinito).
-//   * Deadlines: carrera 10s + gracia 2s; videoapi 6s. Total < ~18s (evita cancelaciones de Kino).
-//   * Sin navegador oculto (en TV daba not_allowed y perdia tiempo).
+// KinoraTv v1.12.3 — tres correcciones sobre 1.12.2:
+//   * videoapi EN PARALELO con la carrera de PelisPedia (gana si tiene 1080 sano => resolve ~3-8s).
+//   * streamHealthy BAJA al master: lee 1a variante y prueba un segmento real; si no conecta => MUERTO.
+//     (antes un master con manifest inaccesible se entregaba y el player quedaba en "cargando" infinito).
+//   * El master del pool final se verifica con la misma sonda antes de usarse.
+// Orden: 1080 PelisPedia sano > 1080 videoapi sano > master audio sano (ultimo).
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
@@ -27,7 +28,7 @@ const IMDB_TTL = 7 * 24 * 3600 * 1000;
 const HOME_TTL = 30 * 60 * 1000;
 const HOME_CONC = 4;
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
-const SERVER_LABEL = { vidhide: "Vidhide", voe: "Voe", streamwish: "Streamwish", doodstream: "Dood", filemoon: "Filemoon", rapidvideo: "Rapid", mixdrop: "Mixdrop", streamtape: "Streamtape", okru: "Okru", vidmoly: "Vidmoly", uqload: "Uqload", supervideo: "Supervideo", vidoza: "Vidoza", mp4upload: "Mp4upload", streamlare: "Streamlare", streamvid: "Streamvid", streamhide: "Streamhide", wolfstream: "Wolfstream", lulustream: "Lulustream", fastream: "Fastream", goodstream: "Goodstream", nupload: "Nupload", vimeos: "Vimeos", zures: "Zures" };
+const SERVER_LABEL = { vidhide: "Vidhide", voe: "Voe", streamwish: "Streamwish", doodstream: "Dood", filemoon: "Filemoon", rapidvideo: "Rapid", mixdrop: "Mixdrop", streamtape: "Streamtape", okru: "Okru", vidmoly: "Vidmoly", uqload: "Uqload", supervideo: "Supervideo", vidoza: "Vidoza", mp4upload: "Mp4upload", streamlare: "Streamlare", streamvid: "Streamvid", streamhide: "Streamhide", wolfstream: "Wolfstream", lulustream: "Lulustream", fastream: "Fastream", goodstream: "Goodstream", nupload: "Nupload", vimeos: "Vimeos", zures: "Zures", videoapi: "videoapi" };
 const PRIMARY_ORDER = ["vidhide", "voe", "streamwish"];
 const EXTRA_ORDER = ["mixdrop", "streamtape", "okru", "vidmoly", "uqload", "supervideo", "vidoza", "mp4upload", "streamlare", "streamvid", "streamhide", "wolfstream", "lulustream", "fastream", "goodstream", "nupload", "vimeos", "zures", "filemoon", "doodstream"];
 const MSG_NO_RESOLVER = "Falta el motor de reproducción de servidores. Instálalo desde Ajustes → Plugins (repo del resolvedor universal de hosters) y reintenta.";
@@ -97,18 +98,28 @@ async function probeSeg(abs, referer) {
   }
   return false;
 }
+// v1.12.3: si es master, BAJA a la 1a variante y prueba un segmento real. Sin eso => muerto.
 async function streamHealthy(variantUrl, referer) {
   try {
     if (isBadHost(variantUrl)) { log("host en cache mala", hostOf(variantUrl)); return false; }
     let body;
     try { body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS, MAX_BYTES_PLAYLIST); } catch (e) { log("host inaccesible en sonda", hostOf(variantUrl)); markBadHost(variantUrl); return false; }
     if (!body) { markBadHost(variantUrl); return false; }
-    if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
+    let base = variantUrl;
+    if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) {
+      const ls = body.split(/\r?\n/); let v = null;
+      for (let i = 0; i < ls.length; i++) { if (ls[i].indexOf("#EXT-X-STREAM-INF:") === 0) { const n = ls[i+1]; if (n && n.charAt(0) !== "#") { v = n; break; } } }
+      if (!v) return true;
+      const vurl = resolveUrl(variantUrl, v);
+      let vb; try { vb = await getText(vurl, { "User-Agent": UA, "Referer": referer }, PROBE_MS, MAX_BYTES_PLAYLIST); } catch (e) { log("master->variante inaccesible", hostOf(vurl)); markBadHost(variantUrl); return false; }
+      if (!vb) { markBadHost(variantUrl); return false; }
+      body = vb; base = vurl;
+    }
     const lines = body.split(/\r?\n/); let seg = null;
     for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
     if (!seg) return true;
-    const ok = await probeSeg(resolveUrl(variantUrl, seg), referer);
-    if (!ok) { log("segmento muerto", variantUrl.slice(0, 45)); markBadHost(variantUrl); }
+    const ok = await probeSeg(resolveUrl(base, seg), referer);
+    if (!ok) { log("segmento muerto", base.slice(0, 45)); markBadHost(variantUrl); }
     return ok;
   } catch (e) { return false; }
 }
@@ -221,7 +232,7 @@ async function tryVideoapi(ref) {
         const s = streamFromPinned(pinned, emb, "videoapi", { mime: HLS_MIME, headers: { Referer: "https://vimeos.net/", "User-Agent": UA } });
         if (pinned.muxed === false) { MASTER_POOL.push(s); continue; }
         if (!(await streamHealthy(pinned.url, emb))) continue;
-        s._healthy = true;
+        s._healthy = true; s._server = "videoapi";
         log("videoapi OK (pineado)", (pinned.height || 0) + "p", s.url.slice(0, 50));
         return s;
       } catch (e) { log("videoapi embed fail", e && e.message); }
@@ -254,13 +265,15 @@ function firstValidPreferring(tasks, cap) {
     }).catch(() => { pending -= 1; if (pending === 0 && !settled) finish(); }));
   });
 }
-function pickStreamFrom(list, resolverOk) {
-  return firstValidPreferring(list.map((x) => (async () => {
+// v1.12.3: videoapi corre EN PARALELO dentro de la carrera (task del primer embed).
+function pickStreamFrom(list, resolverOk, ref) {
+  return firstValidPreferring(list.map((x, i) => (async () => {
     const t0 = Date.now();
     const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
     if (resolverOk) tasks.push(viaResolver(x.url, PEDIA + "/", x.label).catch(() => null));
+    if (i === 0 && ref) tasks.push(tryVideoapi(ref).catch(() => null));
     const s = await firstAny(tasks);
-    if (s) s._server = x.srv.servername;
+    if (s) s._server = s._server || x.srv.servername;
     log("embed", x.srv.servername, (Date.now() - t0) + "ms");
     return s;
   })().catch(() => null)), qualityCap());
@@ -320,22 +333,21 @@ export async function resolve(ref) {
   if (resolverOk) { const rk = await rankEmbeds(all); all = rk.list; resolverOk = rk.allowed; }
   let dec = all;
   if (o.p) { const chosen = all.filter((x) => x.srv.servername === o.p); if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); } }
-  // 1) PelisPedia 1080/720 pineado y SANO
-  let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk);
-  if (!stream && o.p && all.length > dec.length) { log("alternative sin stream; reintento con todos los servidores"); stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk); }
-  if (!stream && dec.length > FIRST_WAVE) stream = await pickStreamFrom(dec.slice(FIRST_WAVE, MAX_EMBEDS), resolverOk);
-  // 2) videoapi 1080 pineado y sano
-  if (!stream) stream = await withCap(tryVideoapi(ref), VIDEOAPI_MS, null);
-  // 3) master audio (ULTIMO recurso)
-  if (!stream && MASTER_POOL.length) { stream = MASTER_POOL[0]; log("master audio como ULTIMO recurso"); }
+  let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk, ref);
+  if (!stream && o.p && all.length > dec.length) { log("alternative sin stream; reintento con todos los servidores"); stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk, ref); }
+  if (!stream && dec.length > FIRST_WAVE) stream = await pickStreamFrom(dec.slice(FIRST_WAVE, MAX_EMBEDS), resolverOk, null);
+  if (!stream && MASTER_POOL.length) {
+    for (const m of MASTER_POOL) { if (await streamHealthy(m.url, (m.headers && m.headers.Referer) || PEDIA + "/")) { stream = m; log("master audio sano como ULTIMO recurso"); break; } }
+  }
   if (stream) {
     const srvName = stream._server || o.p || null;
     delete stream._server; delete stream._height; delete stream._muxed;
     stream.expiresInSeconds = 7200;
     const alts = altsFor(srvName, o, pd.embeds, lang);
     if (alts.length) stream.alternatives = alts;
-    sset(ck, { at: Date.now(), stream: stream, server: srvName, embeds: pd.embeds, o: o, lang: lang, src: srvName || "videoapi/master" }, CACHE_TTL);
-    log("servidor actual:", srvName || "(videoapi/master)", "| alternatives:", alts.length, "| total:", (Date.now() - t0) + "ms");
+    bumpGood(srvName);
+    sset(ck, { at: Date.now(), stream: stream, server: srvName, embeds: pd.embeds, o: o, lang: lang, src: srvName || "master" }, CACHE_TTL);
+    log("servidor actual:", srvName || "(master)", "| alternatives:", alts.length, "| total:", (Date.now() - t0) + "ms");
     return stream;
   }
   throw kino.error("not_found", "sin stream " + pd.embeds.map((e)=>e.servername).join(","), { userMessage: resolverOk ? MSG_NEEDS_BROWSER : MSG_NO_RESOLVER });

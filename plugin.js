@@ -1,26 +1,26 @@
 /// <reference path="./kino.d.ts" />
-// KinoraTv v1.12.1 — base 1.7.9 + RESTAURA master sintetizado para audio separado:
-//   si el master trae TYPE=AUDIO y hay variante >=720: fija la variante 1080 y pasa el audio
-//   como pista aparte (audioTracks); Kino sintetiza el master => 1080 fijo con audio.
-//   Etiqueta del stream lo avisa ("· 1080p + audio"). Master real SOLO si no hay variante usable.
-// Mas: cache Pedia/stream, prepare barato, timeout Pedia, sondas maxBytes, videoapi rescate pineado.
+// KinoraTv v1.12.2 — ORDEN ESTRICTO Y HOSTS SANOS:
+//   1) 1080 PelisPedia pineado y SANO (host accesible)  2) 1080 videoapi  3) master audio (ULTIMO).
+//   * Sonda: conexion fallida o 404 = host MUERTO => se descarta ANTES de entregar (adios "cargando" infinito).
+//   * Deadlines: carrera 10s + gracia 2s; videoapi 6s. Total < ~18s (evita cancelaciones de Kino).
+//   * Sin navegador oculto (en TV daba not_allowed y perdia tiempo).
 // Reglas Kino: await null antes de throw; refs opacos; streamHosts/fetchHosts any; apiVersion 31.
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 const PEDIA = "https://pelispedia.mov";
 const HLS_MIME = "application/x-mpegURL";
 const MIN_HEIGHT = 720;
-const RESOLVE_DEADLINE_MS = 20000;
-const DEADLINE_EXTENSION_MS = 6000;
-const FETCH_MS = 3500;
-const PROBE_MS = 2500;
-const PEDIA_MS = 5000;
-const VIDEOAPI_MS = 10000;
+const RESOLVE_DEADLINE_MS = 10000;
+const DEADLINE_EXTENSION_MS = 2000;
+const FETCH_MS = 2500;
+const PROBE_MS = 1500;
+const PEDIA_MS = 4000;
+const VIDEOAPI_MS = 6000;
 const MAX_BYTES_PLAYLIST = 65536;
 const MAX_BYTES_PROBE = 2048;
 const MAX_BYTES_HTML = 262144;
 const BAD_HOST_TTL_MS = 90000;
 const MAX_EMBEDS = 8;
-const FIRST_WAVE = 4;
+const FIRST_WAVE = 3;
 const CACHE_TTL = 60 * 1000;
 const PEDIA_TTL = 10 * 60 * 1000;
 const IMDB_TTL = 7 * 24 * 3600 * 1000;
@@ -34,9 +34,11 @@ const MSG_NO_RESOLVER = "Falta el motor de reproducción de servidores. Instála
 const MSG_NEEDS_BROWSER = "Este título solo se abre con navegador web y tu aparato no lo soporta. Prueba en el celular, otro servidor u otro título.";
 const VIDEOAPI_BASE = "https://videoapi.la";
 const VIDEOAPI_VIMEOS_RE = /https:\/\/vimeos\.net\/embed-[A-Za-z0-9]+\.html(?:\?cf=[^"'\s]*)?/gi;
+let MASTER_POOL = [];
 function serverLabel(name) { return SERVER_LABEL[name] || (name ? String(name) : "Servidor"); }
 function langLabelOf(lang) { return LANG_LABEL[lang] || "Latino"; }
 function sleepMs(ms) { return new Promise((res) => { let left = ms; const step = () => { const chunk = Math.min(5000, left); left -= chunk; try { kino.sleep(chunk).then(() => { if (left > 0) step(); else res(); }).catch(() => res()); } catch (e) { res(); } }; step(); }); }
+function withCap(p, ms, dflt) { return Promise.race([ p.catch(() => dflt), sleepMs(ms).then(() => dflt) ]); }
 function log() { try { kino.log.apply(kino, arguments); } catch (e) {} }
 function pack(o) { return JSON.stringify(o); }
 function unpack(ref) { if (ref && typeof ref === "object") return ref; try { const o = JSON.parse(ref); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; } }
@@ -82,32 +84,39 @@ function unpackPE(src) { const m = /\}\('(.*)', *(\d+|\[\]), *(\d+), *'(.*)'\.sp
 function findPackedM3u8(up) { if (!up) return null; for (const k of ["hls4", "hls3", "hls2"]) { const m = new RegExp('"' + k + '"\\s*:\\s*"(https?:[^"]+)"').exec(up); if (m) return m[1].replace(/\\\//g, "/"); } let m = /file\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/.exec(up); if (m) return m[1].replace(/\\\//g, "/"); m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/.exec(up); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function findM3u8(html) { let m = /https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); m = /https?:\/\/morencius\.com\/stream\/[^"'\s\\]+/i.exec(html); if (m) return m[0].replace(/\\\//g, "/"); return null; }
 function mimeGuess(u) { if (/\.m3u8/i.test(u)) return HLS_MIME; if (/\.mp4|\.m4v|videoplayback/i.test(u)) return "video/mp4"; return undefined; }
+async function probeSeg(abs, referer) {
+  for (let a = 0; a < 2; a++) {
+    try {
+      const r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS, maxBytes: MAX_BYTES_PROBE });
+      const st = r && r.status;
+      if (st === 404 || st === 410) {
+        try { const r2 = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS, maxBytes: MAX_BYTES_PROBE }); const s2 = r2 && r2.status; return !(s2 === 404 || s2 === 410); } catch (e) { return false; }
+      }
+      return true;
+    } catch (e) {}
+  }
+  return false;
+}
 async function streamHealthy(variantUrl, referer) {
   try {
     if (isBadHost(variantUrl)) { log("host en cache mala", hostOf(variantUrl)); return false; }
     let body;
     try { body = await getText(variantUrl, { "User-Agent": UA, "Referer": referer }, PROBE_MS, MAX_BYTES_PLAYLIST); } catch (e) { log("host inaccesible en sonda", hostOf(variantUrl)); markBadHost(variantUrl); return false; }
-    if (!body) return true;
+    if (!body) { markBadHost(variantUrl); return false; }
     if (body.indexOf("#EXT-X-STREAM-INF:") >= 0) return true;
     const lines = body.split(/\r?\n/); let seg = null;
     for (const l of lines) { if (l && l.charAt(0) !== "#") { seg = l; break; } }
     if (!seg) return true;
-    const abs = resolveUrl(variantUrl, seg);
-    let r;
-    try { r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer, "Range": "bytes=0-1" }, timeoutMs: PROBE_MS, maxBytes: MAX_BYTES_PROBE }); } catch (e) { return true; }
-    let st = r && r.status;
-    if (st === 404 || st === 410) {
-      try { r = await kino.fetch(abs, { headers: { "User-Agent": UA, "Referer": referer }, timeoutMs: PROBE_MS, maxBytes: MAX_BYTES_PROBE }); st = r && r.status; } catch (e) { return true; }
-    }
-    if (st === 404 || st === 410) { log("segment 404 confirmado", abs.slice(0, 45)); markBadHost(abs); return false; }
-    return true;
-  } catch (e) { return true; }
+    const ok = await probeSeg(resolveUrl(variantUrl, seg), referer);
+    if (!ok) { log("segmento muerto", variantUrl.slice(0, 45)); markBadHost(variantUrl); }
+    return ok;
+  } catch (e) { return false; }
 }
 async function pinQuality(url, referer) {
   try {
     const cap = qualityCap();
     const body = await getText(url, { "User-Agent": UA, "Referer": referer }, FETCH_MS, MAX_BYTES_PLAYLIST);
-    if (!body) return { url: url, height: 0, muxed: true };
+    if (!body) return null;
     if (body.indexOf("#EXT-X-STREAM-INF:") < 0) return { url: url, height: 0, muxed: true };
     const lines = body.split(/\r?\n/); let best = null;
     for (let i = 0; i < lines.length; i++) {
@@ -120,11 +129,8 @@ async function pinQuality(url, referer) {
     }
     const am = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI="([^"]+)"/.exec(body);
     if (am) {
-      if (best && best.h >= MIN_HEIGHT) {
-        log("master sintetizado: video", best.h + "p", "+ audio aparte");
-        return { url: best.url, height: best.h, muxed: true, audio: resolveUrl(url, am[1]) };
-      }
-      log("master multi-idioma sin variante usable: master REAL (audio), ULTIMO recurso");
+      if (best && best.h >= MIN_HEIGHT) { log("master sintetizado: video", best.h + "p", "+ audio aparte"); return { url: best.url, height: best.h, muxed: true, audio: resolveUrl(url, am[1]) }; }
+      log("master REAL (audio) -> pool ultimo recurso");
       return { url: url, height: 0, muxed: false };
     }
     if (!best) return { url: url, height: 0, muxed: true };
@@ -134,22 +140,11 @@ async function pinQuality(url, referer) {
   } catch (e) { log("pinQuality err", (e && e.message) || e); return null; }
 }
 function mirrorUrls(url) { let h; try { h = new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return []; } const idm = /\/(?:embed|e|v|d)\/([A-Za-z0-9]+)/.exec(url); if (!idm) return []; const id = idm[1]; const out = []; if (VIDHIDE_FAM.test(h)) { for (const m of VIDHIDE_MIRRORS) { if (m !== h) { out.push("https://" + m + "/v/" + id); out.push("https://" + m + "/embed/" + id); } } } else if (WISH_FAM.test(h)) { for (const m of WISH_MIRRORS) { if (m !== h) out.push("https://" + m + "/e/" + id); } } return out.slice(0, 1); }
-function streamFromPinned(pinned, referer, label, baseStream) {
-  let s;
-  if (baseStream) { s = baseStream; s.url = pinned.url; } else { s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: referer, "User-Agent": UA } }; }
-  if (!s.mime) s.mime = HLS_MIME;
-  if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA };
-  if (pinned.audio) s.audioTracks = [{ lang: "es", url: pinned.audio, label: "Latino" }];
-  if (pinned.height && pinned.audio) s.label = (label + " · " + pinned.height + "p + audio").slice(0, 48);
-  else if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48);
-  else if (pinned.muxed === false) s.label = (label + " · master audio").slice(0, 48);
-  if (!s.label || s.label.indexOf("undefined") >= 0) s.label = (label || "Servidor").slice(0, 48);
-  s._height = pinned.height; s._muxed = pinned.muxed;
-  return s;
-}
+function streamFromPinned(pinned, referer, label, baseStream) { let s; if (baseStream) { s = baseStream; s.url = pinned.url; } else { s = { url: pinned.url, mime: HLS_MIME, headers: { Referer: referer, "User-Agent": UA } }; } if (!s.mime) s.mime = HLS_MIME; if (!s.headers) s.headers = { Referer: referer, "User-Agent": UA }; if (pinned.audio) s.audioTracks = [{ lang: "es", url: pinned.audio, label: "Latino" }]; if (pinned.height && pinned.audio) s.label = (label + " · " + pinned.height + "p + audio").slice(0, 48); else if (pinned.height) s.label = (label + " · " + pinned.height + "p").slice(0, 48); else if (pinned.muxed === false) s.label = (label + " · master audio").slice(0, 48); if (!s.label || s.label.indexOf("undefined") >= 0) s.label = (label || "Servidor").slice(0, 48); s._height = pinned.height; s._muxed = pinned.muxed; return s; }
 async function viaDirect(embedUrl, referer, label) {
   const urls = [embedUrl].concat(mirrorUrls(embedUrl));
-  let firstNoHealthy = null;
+  const cap = qualityCap();
+  let best = null;
   for (const u of urls) {
     let eh = null;
     try { eh = await getText(u, { "User-Agent": UA, "Referer": referer, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8" }, FETCH_MS, MAX_BYTES_HTML); } catch (e) { eh = null; }
@@ -157,14 +152,16 @@ async function viaDirect(embedUrl, referer, label) {
     let m3u8 = findM3u8(eh);
     if (!m3u8) { const pm = /p,a,c,k,e,d[\s\S]*?<\/script>/.exec(eh); if (pm) m3u8 = findPackedM3u8(unpackPE(pm[0])); }
     if (!m3u8) continue;
-    const abs = resolveUrl(u, m3u8);
-    const pinned = await pinQuality(abs, u);
+    const pinned = await pinQuality(resolveUrl(u, m3u8), u);
     if (!pinned) continue;
     const s = streamFromPinned(pinned, u, label, { mime: HLS_MIME, headers: { Referer: u, "User-Agent": UA } });
-    if (pinned.muxed === false || await streamHealthy(pinned.url, u)) { log("direct OK", u.slice(0, 42)); return s; }
-    if (!firstNoHealthy) firstNoHealthy = s;
+    if (pinned.muxed === false) { MASTER_POOL.push(s); continue; }
+    if (!(await streamHealthy(pinned.url, u))) { log("direct descarta host muerto", u.slice(0, 40)); continue; }
+    s._healthy = true;
+    if (!best || pinned.height > (best._height || 0)) best = s;
+    if (best && best._height === cap) break;
   }
-  if (firstNoHealthy) { log("direct OK(no-healthy)"); return firstNoHealthy; }
+  if (best) { log("direct OK", best.url.slice(0, 42)); return best; }
   return null;
 }
 let _resolverUp = null;
@@ -178,23 +175,24 @@ async function viaResolver(embedUrl, referer, label) {
     try {
       const res = await kino.plugins.call("resolver", "resolve", { url: embedUrl, referer: referer });
       if (!res || !Array.isArray(res.streams) || !res.streams.length) { log("resolver empty", (res && res.error) || "empty"); return null; }
-      let capMuxHealthy = null, muxHealthy = null, capMuxAny = null, muxAny = null, masterAny = null;
+      let best = null;
       const n = Math.min(res.streams.length, 3);
       for (let i = 0; i < n; i++) {
         const base = resolverStream(res.streams[i], referer, label);
         if (!base) continue;
         const ref2 = base.headers.Referer || referer;
+        if (isBadHost(base.url)) continue;
         const pinned = await pinQuality(base.url, ref2);
         if (!pinned) continue;
         const main = streamFromPinned(pinned, ref2, label, base);
-        const entry = { main: main, res: res };
-        if (pinned.height === cap && pinned.muxed) { if (!capMuxAny) capMuxAny = entry; if (!capMuxHealthy && await streamHealthy(main.url, ref2)) capMuxHealthy = entry; }
-        else if (pinned.muxed && pinned.height >= MIN_HEIGHT) { if (!muxAny) muxAny = entry; if (!muxHealthy && await streamHealthy(main.url, ref2)) muxHealthy = entry; }
-        else if (!pinned.muxed && !masterAny) { masterAny = entry; }
+        if (pinned.muxed === false) { MASTER_POOL.push(main); continue; }
+        if (!(await streamHealthy(pinned.url, ref2))) { log("resolver descarta host muerto", hostOf(pinned.url)); continue; }
+        main._healthy = true;
+        if (!best || pinned.height > (best._height || 0)) best = attachSubs(main, res);
+        if (best && best._height === cap) break;
       }
-      const pick = capMuxHealthy || muxHealthy || capMuxAny || muxAny || masterAny;
-      if (pick) { const tag = pick === capMuxHealthy ? "cap,muxed" : pick === muxHealthy ? "muxed" : pick === capMuxAny ? "cap,muxed(sin-confirmar)" : pick === muxAny ? "muxed(sin-confirmar)" : "master+audio(ultimo)"; log("resolver OK(" + tag + ")", (pick.main.url || "").slice(0, 55)); return attachSubs(pick.main, pick.res); }
-      log("resolver sin candidatos");
+      if (best) { log("resolver OK", (best._height || 0) + "p", (best.url || "").slice(0, 55)); return best; }
+      log("resolver sin candidatos sanos");
       return null;
     } catch (e) { const code = e && e.code ? e.code : ""; log("resolver call err", code || (e && e.message)); if (code !== "timeout" && code !== "network") return null; }
   }
@@ -221,7 +219,9 @@ async function tryVideoapi(ref) {
         const pinned = await pinQuality(m[0], emb);
         if (!pinned) continue;
         const s = streamFromPinned(pinned, emb, "videoapi", { mime: HLS_MIME, headers: { Referer: "https://vimeos.net/", "User-Agent": UA } });
-        if (pinned.muxed !== false && !(await streamHealthy(pinned.url, emb))) continue;
+        if (pinned.muxed === false) { MASTER_POOL.push(s); continue; }
+        if (!(await streamHealthy(pinned.url, emb))) continue;
+        s._healthy = true;
         log("videoapi OK (pineado)", (pinned.height || 0) + "p", s.url.slice(0, 50));
         return s;
       } catch (e) { log("videoapi embed fail", e && e.message); }
@@ -229,9 +229,6 @@ async function tryVideoapi(ref) {
   } catch (e) { log("videoapi error", e && e.message); }
   return null;
 }
-let _browserDead = false;
-function hasBrowser() { return typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function"; }
-async function viaBrowser(url, referer, label) { if (_browserDead || !hasBrowser()) return null; try { const page = await kino.browser.capture(url, { timeoutMs: 18000, headers: { Referer: referer, "User-Agent": UA }, match: "\\.m3u8|\\.mp4" }); const best = (page && page.media || []).find((m) => /m3u8/i.test(m.url)) || (page && page.media && page.media[0]); if (best) { log("browser OK", best.url.slice(0, 55)); const s = { url: best.url, mime: best.mime || HLS_MIME, headers: best.headers || { Referer: referer, "User-Agent": UA }, label: (label + " · navegador").slice(0, 48) }; s._height = 0; s._muxed = true; return s; } } catch (e) { const code = e && e.code ? e.code : ""; log("browser err", code || e.message); if (code === "browser_unavailable") _browserDead = true; } return null; }
 function firstAny(tasks) { return new Promise((done) => { let pending = tasks.length, settled = false; if (!pending) { done(null); return; } tasks.forEach((t) => t.then((r) => { if (settled) return; if (r) { settled = true; done(r); return; } pending -= 1; if (pending === 0) { settled = true; done(null); } }).catch(() => { pending -= 1; if (pending === 0 && !settled) { settled = true; done(null); } })); }); }
 function scoreOf(res, cap) { const h = res._height || 0; const mux = res._muxed !== false; let s = 0; if (h === cap) s += 4; else if (h >= MIN_HEIGHT) s += 2; else if (h === 0) s += 1; if (mux) s += 1; return s; }
 function firstValidPreferring(tasks, cap) {
@@ -242,7 +239,7 @@ function firstValidPreferring(tasks, cap) {
     if (!pending) { done(null); return; }
     const atDeadline = () => {
       if (settled) return;
-      if (fallback && fallback._muxed === false && pending > 0 && !extended) { extended = true; log("prorroga 6s: esperando un 1080 fijo antes del master"); sleepMs(DEADLINE_EXTENSION_MS).then(atDeadline); return; }
+      if (fallback && fallback._muxed === false && pending > 0 && !extended) { extended = true; log("prorroga 2s: esperando un 1080 fijo antes del master"); sleepMs(DEADLINE_EXTENSION_MS).then(atDeadline); return; }
       finish();
     };
     sleepMs(RESOLVE_DEADLINE_MS).then(atDeadline);
@@ -259,10 +256,12 @@ function firstValidPreferring(tasks, cap) {
 }
 function pickStreamFrom(list, resolverOk) {
   return firstValidPreferring(list.map((x) => (async () => {
+    const t0 = Date.now();
     const tasks = [ viaDirect(x.url, PEDIA + "/", x.label).catch(() => null) ];
     if (resolverOk) tasks.push(viaResolver(x.url, PEDIA + "/", x.label).catch(() => null));
     const s = await firstAny(tasks);
     if (s) s._server = x.srv.servername;
+    log("embed", x.srv.servername, (Date.now() - t0) + "ms");
     return s;
   })().catch(() => null)), qualityCap());
 }
@@ -300,6 +299,7 @@ export async function prepare(ref) { try { const o = unpack(ref); if (!o.t) retu
 export async function resolve(ref) {
   const o = unpack(ref); await null;
   if (!o.t) throw kino.error("not_found", "ref sin título");
+  MASTER_POOL = [];
   const isSeries = o.k === "series";
   const lang = o.lang || "LAT";
   const langLabel = langLabelOf(lang);
@@ -311,8 +311,7 @@ export async function resolve(ref) {
   const ck = streamKey(path, lang, o.p);
   const hit = sget(ck);
   if (hit && hit.stream && hit.stream.url && Date.now() - hit.at < CACHE_TTL && !isBadHost(hit.stream.url)) { const s = Object.assign({}, hit.stream); s.expiresInSeconds = 7200; const alts = altsFor(hit.server, o, hit.embeds, lang); if (alts.length) s.alternatives = alts; log("cache HIT", hit.server || hit.src, (Date.now() - t0) + "ms"); return s; }
-  const boot = await Promise.all([ probeResolver() ]);
-  let resolverOk = boot[0];
+  let resolverOk = await probeResolver();
   const pd = await getPedia(path, lang);
   if (!pd) throw kino.error("not_found", "pedia sin html", { userMessage: "PelisPedia no respondió. Reintenta." });
   let all = pd.all;
@@ -321,19 +320,22 @@ export async function resolve(ref) {
   if (resolverOk) { const rk = await rankEmbeds(all); all = rk.list; resolverOk = rk.allowed; }
   let dec = all;
   if (o.p) { const chosen = all.filter((x) => x.srv.servername === o.p); if (chosen.length) { dec = chosen; log("alternative elegida:", o.p); } }
+  // 1) PelisPedia 1080/720 pineado y SANO
   let stream = await pickStreamFrom(dec.slice(0, FIRST_WAVE), resolverOk);
   if (!stream && o.p && all.length > dec.length) { log("alternative sin stream; reintento con todos los servidores"); stream = await pickStreamFrom(all.slice(0, FIRST_WAVE), resolverOk); }
   if (!stream && dec.length > FIRST_WAVE) stream = await pickStreamFrom(dec.slice(FIRST_WAVE, MAX_EMBEDS), resolverOk);
-  if (!stream) stream = await tryVideoapi(ref);
-  if (!stream) stream = await viaBrowser(PEDIA + path, PEDIA + "/", "PelisPedia · " + langLabel);
+  // 2) videoapi 1080 pineado y sano
+  if (!stream) stream = await withCap(tryVideoapi(ref), VIDEOAPI_MS, null);
+  // 3) master audio (ULTIMO recurso)
+  if (!stream && MASTER_POOL.length) { stream = MASTER_POOL[0]; log("master audio como ULTIMO recurso"); }
   if (stream) {
     const srvName = stream._server || o.p || null;
     delete stream._server; delete stream._height; delete stream._muxed;
     stream.expiresInSeconds = 7200;
     const alts = altsFor(srvName, o, pd.embeds, lang);
     if (alts.length) stream.alternatives = alts;
-    sset(ck, { at: Date.now(), stream: stream, server: srvName, embeds: pd.embeds, o: o, lang: lang, src: srvName || "videoapi/browser" }, CACHE_TTL);
-    log("servidor actual:", srvName || "(videoapi/navegador)", "| alternatives:", alts.length, "| total:", (Date.now() - t0) + "ms");
+    sset(ck, { at: Date.now(), stream: stream, server: srvName, embeds: pd.embeds, o: o, lang: lang, src: srvName || "videoapi/master" }, CACHE_TTL);
+    log("servidor actual:", srvName || "(videoapi/master)", "| alternatives:", alts.length, "| total:", (Date.now() - t0) + "ms");
     return stream;
   }
   throw kino.error("not_found", "sin stream " + pd.embeds.map((e)=>e.servername).join(","), { userMessage: resolverOk ? MSG_NEEDS_BROWSER : MSG_NO_RESOLVER });
